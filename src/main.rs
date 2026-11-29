@@ -1,0 +1,148 @@
+//! Signal clone — Phase 1 Axum server.
+//!
+//! The server is ONLY a relay / postman:
+//!   * register / login by username + password (Argon2id hashes only)
+//!   * public-key directory (exact-username lookup)
+//!   * WebSocket relay of opaque E2EE envelopes (online = instant,
+//!     offline = stored encrypted envelope, deleted on delivery)
+//!   * chunked upload / download-once of encrypted media blobs
+//!   * recovery that DOB can only *identify* — the 12-word phrase is
+//!     the only proof, and a new password takes effect 24h after it
+//!     is confirmed.
+//! It NEVER stores a plaintext message, a private key, or a password.
+//! No paid service anywhere (see README.md — zero-cost rule).
+
+mod auth;
+mod db;
+mod errors;
+mod handlers;
+mod media;
+mod ratelimit;
+mod state;
+mod ws;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{get, post},
+    Router,
+};
+use state::{AppState, Config};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "signal_axum_server=info,tower_http=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let config = Arc::new(Config::from_env());
+    let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
+    std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
+    std::fs::create_dir_all(config.media_dir.join("tmp")).expect("failed to create media tmp directory");
+
+    let state = AppState {
+        db: Arc::new(Mutex::new(conn)),
+        config: config.clone(),
+        limiter: Arc::new(ratelimit::RateLimiter::new()),
+        peers: Arc::new(Mutex::new(HashMap::new())),
+        media_dir: config.media_dir.clone(),
+    };
+
+    // Hourly janitor: drop envelopes older than 7 days and media older
+    // than 24h (files included). Runs in the background, never blocks
+    // requests.
+    {
+        let janitor = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                let stale_files: Vec<String> = {
+                    let db = janitor.db.lock().await;
+                    match db::cleanup_stale(&db) {
+                        Ok((envs, media)) => {
+                            if envs > 0 || !media.is_empty() {
+                                tracing::info!(envelopes = envs, media = media.len(), "janitor cleaned stale rows");
+                            }
+                            media
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "janitor failed");
+                            Vec::new()
+                        }
+                    }
+                };
+                for id in stale_files {
+                    let _ = std::fs::remove_file(janitor.media_dir.join(format!("{id}.bin")));
+                }
+            }
+        });
+    }
+
+    let app = Router::new()
+        .route("/", get(handlers::root))
+        .route("/health", get(handlers::health))
+        .route("/register", post(handlers::register))
+        .route("/login", post(handlers::login))
+        .route("/users/:username/exists", get(handlers::user_exists))
+        .route("/users/:username/public-key", get(handlers::public_key))
+        .route("/recovery/start", post(handlers::recovery_start))
+        .route("/recovery/confirm", post(handlers::recovery_confirm))
+        .route("/recovery/cancel", post(handlers::recovery_cancel))
+        .route("/ws", get(ws::ws_handler))
+        .route("/media/upload", post(media::upload_chunk))
+        .route("/media/:id", get(media::download))
+        .layer(TraceLayer::new_for_http())
+        // Flutter Web runs in the browser, so CORS must allow it.
+        // Permissive here for Phase 1 dev; lock `allow_origin` to your
+        // real web origin before opening the server to the internet.
+        .layer(CorsLayer::permissive())
+        // Media: video blobs up to 100 MB + chunk overhead.
+        .layer(DefaultBodyLimit::max(110 * 1024 * 1024))
+        .with_state(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("failed to bind server port");
+    tracing::info!(port = config.port, "signal-clone server (Phase 1) listening on {}", addr);
+    tracing::info!("health check: curl http://localhost:{}/health", config.port);
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server error");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Ctrl+C received — shutting down gracefully"),
+        _ = terminate => tracing::info!("SIGTERM received — shutting down gracefully"),
+    }
+}

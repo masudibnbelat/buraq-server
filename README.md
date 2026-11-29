@@ -1,0 +1,340 @@
+# Signal Clone — Axum Server (Phase 1)
+
+The server is **only a relay / postman**. It delivers encrypted envelopes
+and stores nothing it can read:
+
+| Stored on the server (SQLite `data/signal.db`) | NEVER stored |
+|---|---|
+| username, Argon2id password hash | plaintext messages |
+| Argon2id hash of the date of birth (optional, identification only) | private keys |
+| public key bundle (username → public key) | passwords (only Argon2id hashes) |
+| Argon2id hash of the 12-word recovery phrase | message content of any kind |
+| opaque E2EE envelopes, **only while the recipient is offline** — deleted on delivery / ack (max 7 days) | envelopes are never logged or decrypted |
+| encrypted media blobs — deleted after **one** download (max 24h) | media bytes are never opened or logged |
+
+**Zero-cost rule (plan page 10):** no paid service anywhere. No Twilio,
+no LiveKit Cloud, no paid DB, no paid hosting. SQLite on disk, HMAC
+tokens, self-hosted everything. Target: 10–100 users on the Oracle
+Cloud Always Free VPS (ARM, 4 cores / 24 GB RAM).
+
+## Run locally
+
+```bash
+# 1. Rust toolchain (once): https://rustup.rs  (stable)
+#    On Ubuntu/Debian:  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo --version   # needs Rust 1.75+
+
+# 2. Configure
+cp .env.example .env
+# Edit .env — set a real TOKEN_SECRET:
+#   openssl rand -hex 32
+
+# 3. Run (creates data/signal.db on first start)
+cargo run
+# Listening on 0.0.0.0:3000 — health check:
+curl http://localhost:3000/health
+# {"status":"ok","version":"0.1.0","phase":1}
+```
+
+Release build (what the VPS runs):
+
+```bash
+cargo build --release
+./target/release/signal-axum-server
+```
+
+## Environment variables
+
+| Variable | Default | Notes |
+|---|---|---|
+| `PORT` | `3000` | Listens on `0.0.0.0:$PORT`. |
+| `DATABASE_PATH` | `data/signal.db` | SQLite file. Back it up separately, encrypted. |
+| `MEDIA_DIR` | `data/media` | Encrypted blobs + `tmp/` chunk staging. |
+| `TOKEN_SECRET` | *(random per restart)* | **Required in production.** `openssl rand -hex 32`. If unset, tokens die on every restart — by design, never a fixed default. |
+| `RUST_LOG` | `info` | `signal_axum_server=debug` for verbose logs. |
+
+## API — full table
+
+Base URL locally: `http://localhost:3000`. In production:
+`https://<your-domain>` (TLS via Caddy, see Deploy).
+
+Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
+`GET /media/:id` and `/ws`. Tokens live 30 days.
+
+| Method & path | Auth | What it does |
+|---|---|---|
+| `GET /` | — | Server info + endpoint list. |
+| `GET /health` | — | `{"status":"ok","version":"0.1.0","phase":1}`. |
+| `POST /register` | — | New account. Returns `user_id`, `username`, `recovery_phrase` (**show once — the server stores only its hash**), `token`, `expires_at`. |
+| `POST /login` | — | Returns `user_id`, `username`, `token`, `expires_at`, `recovery_pending`. |
+| `GET /users/:username/exists` | — | Exact-username check: `{"username":"...","exists":true}`. No prefix search, no listing (anti-spam, plan page 2). |
+| `GET /users/:username/public-key` | — | `{"username","user_id","public_key"}` for E2EE key exchange. |
+| `POST /recovery/start` | — | Identify only (username + DOB). Creates a pending request. Never resets anything by itself. |
+| `POST /recovery/confirm` | — | Prove with the 12-word phrase + new password. New password takes effect **24h after confirmation**. |
+| `POST /recovery/cancel` | Bearer | Cancel a pending/confirmed recovery (the old device's escape hatch). |
+| `GET /ws?token=...` | token | WebSocket relay (see below). |
+| `POST /media/upload?kind=image\|video` | Bearer | Chunked upload of an encrypted blob (headers below). |
+| `GET /media/:id` | Bearer / `?token=` | Download once — file + row are deleted immediately after. |
+
+### Rate limits (in-memory, per IP)
+
+| Route | Limit |
+|---|---|
+| `POST /register` | 5 / hour |
+| `POST /login` | 10 / 10 min (per IP + username) |
+| `GET /users/:username/exists`, `/public-key` | 30 / min |
+| `POST /recovery/start`, `/recovery/confirm` | 5 / hour |
+| Over the limit → `429 {"error":"too many ... attempts — try again later"}` | |
+
+### Username + password rules
+
+Username: 5–32 chars, lowercase `a-z`, digits, `.` and `_` only, must
+not start with a digit. Password: 8–128 chars. Wrong login always
+answers `401 {"error":"wrong username or password"}` (no user-enumeration).
+
+### curl examples
+
+```bash
+BASE=http://localhost:3000
+
+# Register (save the recovery phrase — it is shown exactly once)
+curl -s -X POST $BASE/register -H 'Content-Type: application/json' -d '{
+  "username": "masud.khan",
+  "password": "correct-horse-battery-staple",
+  "public_key": "BASE64-IDENTITY-PUBLIC-KEY-BUNDLE",
+  "dob": "2000-01-15"
+}'
+# {"user_id":"...","username":"masud.khan",
+#  "recovery_phrase":"word1 word2 ... word12",
+#  "token":"...","expires_at":...}
+
+# Login
+curl -s -X POST $BASE/login -H 'Content-Type: application/json' -d '{
+  "username": "masud.khan", "password": "correct-horse-battery-staple"
+}'
+
+# Exact-username check + public key (for starting a chat)
+curl -s $BASE/users/masud.khan/exists
+curl -s $BASE/users/masud.khan/public-key
+
+# Recovery — step 1: identify only (DOB is NOT proof)
+curl -s -X POST $BASE/recovery/start -H 'Content-Type: application/json' -d '{
+  "username": "masud.khan", "dob": "2000-01-15"
+}'
+# {"status":"pending", ...} — nothing is reset yet.
+
+# Recovery — step 2: prove with the phrase + new password
+curl -s -X POST $BASE/recovery/confirm -H 'Content-Type: application/json' -d '{
+  "username": "masud.khan",
+  "recovery_phrase": "word1 word2 ... word12",
+  "new_password": "new-strong-password-123"
+}'
+# {"status":"confirmed","effective_at":...} — new password works 24h later.
+# Wrong phrase 5 times locks the request; start a new one.
+
+# Recovery — cancel from a logged-in device
+curl -s -X POST $BASE/recovery/cancel -H "Authorization: Bearer $TOKEN"
+```
+
+### WebSocket — `GET /ws?token=<token>`
+
+Frames are JSON. The server forwards `envelope` verbatim and never
+logs it. Max envelope 1 MB (text messages are far smaller; media goes
+through `/media/upload`, never the socket).
+
+```jsonc
+// Client -> server: send an E2EE envelope to a username
+{"type":"send","to":"masud.khan","envelope":"<base64 ciphertext>","id":"<client-msg-id>"}
+// Server -> sender: {"type":"sent","id":"..."} (recipient online)
+//                  or {"type":"queued","id":"..."} (stored until they connect)
+
+// Server -> recipient: {"type":"message","from":"<sender user-id>","envelope":"...","id":"..."}
+// Recipient -> server after receiving: {"type":"ack","id":"<envelope id>"}
+
+// Typing indicator (live only, never stored):
+{"type":"typing","to":"masud.khan"}
+// Call setup, Phase 3 (SDP/ICE, opaque to the server, live only):
+{"type":"signal","to":"masud.khan","payload":{ "...": "..." }}
+// Server -> client on connect, when a recovery is pending:
+{"type":"recovery_warning","status":"pending","message":"..."}
+```
+
+On connect the server delivers any stored envelopes first, then
+deletes them. Envelopes older than 7 days are deleted by the hourly
+janitor, media older than 24h likewise.
+
+### Media — chunked upload
+
+```bash
+# Split the ENCRYPTED file into 5 MB chunks and upload in order.
+# Headers per chunk: X-Upload-Id (one uuid for the whole file),
+# X-Chunk-Index (0-based), X-Total-Chunks, kind in the query string.
+curl -s -X POST "$BASE/media/upload?kind=image" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Upload-Id: 11111111-2222-3333-4444-555555555555" \
+  -H "X-Chunk-Index: 0" -H "X-Total-Chunks: 1" \
+  --data-binary @photo.enc
+# Last chunk returns: {"media_id":"...","kind":"image","size_bytes":1234,"url":"/media/<id>"}
+
+# Download once (deletes it):
+curl -s "$BASE/media/<media_id>?token=$TOKEN" -o photo.enc
+# Second download -> 404 {"error":"media not found or already downloaded"}
+```
+
+Limits: image 16 MB, video 100 MB (enforced when chunks are
+assembled), max 10 MB per chunk, max 1000 chunks.
+
+## Deploy — Oracle Cloud Always Free VPS (Ubuntu)
+
+Free tier: ARM Ampere A1, 4 OCPU / 24 GB RAM, 200 GB boot volume.
+The server uses a few MB of RAM idle; the whole stack (Axum + later
+LiveKit + coturn) fits easily.
+
+```bash
+# --- On the VPS (Ubuntu 22.04/24.04, ARM) ---
+sudo apt update && sudo apt install -y curl build-essential pkg-config libssl-dev
+
+# Rust (once)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env
+
+# Get the code (or scp the release binary instead of building on the VPS)
+git clone https://github.com/masudibnbelat/signal-clone-server.git
+cd signal-clone-server
+cp .env.example .env
+# Edit .env: TOKEN_SECRET=$(openssl rand -hex 32), PORT=3000
+
+cargo build --release
+
+# Install as a service
+sudo useradd --system --create-home --home-dir /opt/signal-server signal
+sudo mkdir -p /opt/signal-server/data
+sudo cp target/release/signal-axum-server /opt/signal-server/
+sudo cp systemd/signal-server.service /etc/systemd/system/
+sudo nano /etc/systemd/system/signal-server.service   # set TOKEN_SECRET!
+sudo chown -R signal:signal /opt/signal-server
+sudo systemctl daemon-reload
+sudo systemctl enable --now signal-server
+sudo systemctl status signal-server
+curl http://127.0.0.1:3000/health
+```
+
+### Firewall (Oracle Cloud)
+
+In the OCI console, open ingress on the **VCN security list** for the
+instance: TCP 80 and 443 (from `0.0.0.0/0`), and TCP 22 for SSH.
+On the instance itself: `sudo ufw allow 80,443/tcp && sudo ufw enable`
+(or leave ufw off — the security list is the real firewall). The Axum
+server itself listens only on `127.0.0.1:3000` behind the proxy; never
+expose port 3000 to the internet.
+
+### TLS with Caddy (free Let's Encrypt, auto-renew)
+
+```bash
+# Install Caddy (https://caddyserver.com/docs/install#debian-ubuntu-raspbian)
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update && sudo apt install -y caddy
+
+# /etc/caddy/Caddyfile — replace api.example.com with your domain
+# (or use the VPS public IP with http:// first, then add the domain).
+sudo tee /etc/caddy/Caddyfile > /dev/null <<'EOF'
+api.example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+EOF
+sudo systemctl reload caddy
+curl https://api.example.com/health
+```
+
+No domain yet? Point a free subdomain at the VPS IP (or use the IP
+with plain `http://` for testing only — never for real users, tokens
+and passwords would travel unencrypted). Prefer Caddy over hand-rolled
+nginx + certbot: one file, certificates renew themselves.
+
+### Updating the server
+
+```bash
+cd signal-clone-server && git pull && cargo build --release
+sudo cp target/release/signal-axum-server /opt/signal-server/
+sudo systemctl restart signal-server
+sudo journalctl -u signal-server -f
+```
+
+### Backups
+
+`data/signal.db` is the whole server state (usernames + hashes + keys).
+Back it up encrypted, off the VPS, e.g.:
+
+```bash
+# On the VPS, as the signal user:
+sqlite3 /opt/signal-server/data/signal.db ".backup /tmp/signal-backup.db"
+# then copy /tmp/signal-backup.db somewhere safe and delete the copy.
+```
+
+If the DB is lost, accounts cannot be recovered — there is no other
+copy of the public keys or recovery-phrase hashes. (Messages are safe:
+they live only on the users' phones.)
+
+## Frontend wiring — next step (do NOT wire it yet)
+
+When the Flutter app is connected (next task), it needs exactly one
+config value plus the endpoints above:
+
+```dart
+// lib/config.dart (to be added by the wiring task)
+class ApiConfig {
+  // Android emulator: http://10.0.2.2:3000
+  // Real phone on the same Wi-Fi: http://<your-PC-IP>:3000
+  // Production: https://api.example.com
+  static const String baseUrl = 'https://api.example.com';
+}
+```
+
+Wiring checklist for that task (from the frontend README):
+1. `POST /register` → replace the mock register; show the returned
+   `recovery_phrase` on the existing recovery screen, store the token.
+2. `POST /login` → replace the mock login; keep the token, show the
+   `recovery_pending` warning.
+3. `GET /users/:username/exists` + `/public-key` → the search screen's
+   exact-username lookup.
+4. `GET /ws?token=` → replace mock chat: send envelopes, receive
+   `message` frames, send `ack` after storing locally.
+5. `POST /media/upload` + `GET /media/:id` → replace mock media send.
+6. Recovery screens → `/recovery/start` + `/recovery/confirm` (+
+   `/recovery/cancel` in Settings).
+
+## Project layout
+
+```
+signal-axum-server/
+├── Cargo.toml            # axum 0.7 + tokio, rusqlite (bundled), argon2, bip39
+├── src/
+│   ├── main.rs           # config, router, graceful shutdown, janitor task
+│   ├── state.rs          # Config + AppState (db, limiter, online peers)
+│   ├── db.rs             # SQLite schema + queries (users/envelopes/media/recovery)
+│   ├── auth.rs           # username rules, Argon2id, BIP39 phrases, HMAC tokens
+│   ├── handlers.rs       # register/login/directory/recovery/health
+│   ├── ws.rs             # WebSocket relay (online / offline envelopes)
+│   ├── media.rs          # chunked upload, download-once
+│   ├── ratelimit.rs      # in-memory fixed-window limiter
+│   └── errors.rs         # JSON ApiError
+├── .env.example
+├── .gitignore
+├── systemd/signal-server.service
+└── Dockerfile            # optional; binary + systemd is recommended
+```
+
+## What Phase 1 does NOT include (later phases)
+
+- Real E2EE crypto in the app (Phase 3: Rust crypto core, X3DH +
+  Double Ratchet — the server already treats envelopes as opaque).
+- Calls / screen & camera share (Phase 3: WebRTC/LiveKit + coturn on
+  the same VPS; the `/ws` `signal` frame is ready for SDP/ICE).
+- Stories (Phase 4: encrypted blobs, 24h expiry — same pattern as
+  `/media`, different table).
+- Username change (Phase 4+: 30-day rule; `last_username_change`
+  column is already in the schema).
+- Push notifications (FCM free tier, later; notifications carry no
+  message text, only "open the app").

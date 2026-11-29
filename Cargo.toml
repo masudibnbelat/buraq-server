@@ -1,0 +1,32 @@
+[package]
+name = "signal-axum-server"
+version = "0.1.0"
+edition = "2021"
+description = "Signal clone Phase 1 server — Axum relay only. Never stores plaintext messages."
+license = "MIT"
+
+[dependencies]
+# Web framework + async runtime (Axum 0.7 / Tokio 1).
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "limit"] }
+# Serialisation.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Local SQLite only — no separate database server, no paid DB.
+rusqlite = { version = "0.31", features = ["bundled"] }
+# Password hashing (Argon2id) and recovery phrases (real BIP39, 12 words).
+argon2 = "0.5"
+bip39 = "2"
+# Tokens (HMAC-SHA256, hand-rolled — no JWT service, no paid auth).
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["clock"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
