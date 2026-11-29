@@ -14,12 +14,18 @@
 
 FROM rust:1.82-slim-bookworm AS builder
 WORKDIR /app
+# NOTE: only Cargo.toml is copied on purpose. If Cargo.lock were
+# copied, the build would fail whenever it is missing from the repo
+# (your PC generated one with `cargo run` — commit it for reproducible
+# builds, but the build must not depend on it). The build below
+# deliberately does NOT use --locked, so cargo generates/updates the
+# lock file itself instead of failing on it.
 COPY Cargo.toml ./
 COPY src ./src
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config libssl-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && cargo build --release --locked
+    && cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
