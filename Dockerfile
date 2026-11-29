@@ -12,10 +12,13 @@
 #     -v signal-data:/app/data \
 #     signal-server
 
-# Rust 1.85+ is REQUIRED: the latest base64ct (1.8.3) uses
-# edition2024, which Cargo 1.82 cannot even parse
-# ("feature `edition2024` is required"). 1.82 was the old image.
-FROM rust:1.85-slim-bookworm AS builder
+# Do NOT pin a Rust version here. Every build resolves the newest
+# crates, and the newest crates keep needing newer Rust: 1.82 failed
+# on base64ct (edition2024), then 1.85 failed on uuid 1.29.3
+# ("requires rustc 1.89.0"). Pinning one version at a time is
+# whack-a-mole — use the latest stable image instead, so the Rust
+# version always matches whatever the newest crates need.
+FROM rust:slim-bookworm AS builder
 WORKDIR /app
 # NOTE: only Cargo.toml is copied on purpose. If Cargo.lock were
 # copied, the build would fail whenever it is missing from the repo
