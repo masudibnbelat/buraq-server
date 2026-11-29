@@ -12,7 +12,10 @@
 #     -v signal-data:/app/data \
 #     signal-server
 
-FROM rust:1.82-slim-bookworm AS builder
+# Rust 1.85+ is REQUIRED: the latest base64ct (1.8.3) uses
+# edition2024, which Cargo 1.82 cannot even parse
+# ("feature `edition2024` is required"). 1.82 was the old image.
+FROM rust:1.85-slim-bookworm AS builder
 WORKDIR /app
 # NOTE: only Cargo.toml is copied on purpose. If Cargo.lock were
 # copied, the build would fail whenever it is missing from the repo
