@@ -22,12 +22,13 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60; // 30 days
 
-/// Plan rule (page 5): 5-32 chars, lowercase English, digits, dot and
-/// underscore only; must not start with a digit.
+/// Username rule: 4-32 chars (user asked for min 4, was 5),
+/// lowercase English, digits, dot and underscore only; must not
+/// start with a digit. Frontend enforces the same (models.dart).
 pub fn validate_username(username: &str) -> Result<(), ApiError> {
-    if username.len() < 5 || username.len() > 32 {
+    if username.len() < 4 || username.len() > 32 {
         return Err(ApiError::bad_request(
-            "username must be 5-32 characters long",
+            "username must be 4-32 characters long",
         ));
     }
     if username
@@ -52,9 +53,10 @@ pub fn validate_username(username: &str) -> Result<(), ApiError> {
 }
 
 pub fn validate_password(password: &str) -> Result<(), ApiError> {
-    if password.chars().count() < 8 {
+    // Min 4 (user asked for 4, was 8). Frontend enforces the same.
+    if password.chars().count() < 4 {
         return Err(ApiError::bad_request(
-            "password must be at least 8 characters long",
+            "password must be at least 4 characters long",
         ));
     }
     if password.chars().count() > 128 {
