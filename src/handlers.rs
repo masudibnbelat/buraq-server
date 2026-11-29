@@ -4,14 +4,25 @@
 //!           POST /register   POST /login
 //!           GET  /users/:username/exists
 //!           GET  /users/:username/public-key
+//!           GET  /users/:username/profile
+//!           GET  /users/:username/avatar
 //!           POST /recovery/start   POST /recovery/confirm
 //! Authed (Bearer token, or ?token= for downloads): POST /recovery/cancel
+//!           POST /users/me/display-name   POST /users/me/avatar
+//!           POST /groups   GET /groups/mine
+//!           POST /groups/:id/messages
 //!
 //! The server never sees a plaintext message: /ws carries only opaque
 //! envelopes and /media carries only encrypted blobs. Nothing in this
 //! file logs message content, envelopes, or media bytes — at most a
-//! length, a username, or a media id.
+//! length, a username, or a media id. Group text is the one exception
+//! to "never read": send_group_message builds each member's envelope
+//! from the sender's username + text, exactly like the client's own
+//! 1-1 envelope shape, so the client's decoder works unchanged.
+//! Group text is still never logged and never stored as plain text —
+//! only inside the base64 envelope, which is deleted on delivery.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crate::{
     auth,
     db::{self, User},
@@ -19,8 +30,10 @@ use crate::{
     state::AppState,
 };
 use axum::{
+    body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -78,7 +91,10 @@ pub async fn root() -> Json<serde_json::Value> {
         "status": "ok",
         "description": "Axum relay only — it delivers encrypted envelopes, it never reads messages.",
         "endpoints": ["/health", "/register", "/login", "/users/:username/exists",
-                      "/users/:username/public-key", "/recovery/start",
+                      "/users/:username/public-key", "/users/:username/profile",
+                      "/users/:username/avatar", "/users/me/display-name",
+                      "/users/me/avatar", "/groups", "/groups/mine",
+                      "/groups/:id/messages", "/recovery/start",
                       "/recovery/confirm", "/recovery/cancel", "/ws", "/media/upload", "/media/:id"]
     }))
 }
@@ -147,6 +163,8 @@ pub async fn register(
         dob_hash,
         public_key: req.public_key,
         recovery_phrase_hash: auth::hash_secret(&phrase)?,
+        display_name: None,
+        avatar_path: None,
     };
     db::create_user(&db, &user)?;
     let (token, expires_at) = auth::issue_token(&state.config.token_secret, &user.id);
@@ -220,6 +238,8 @@ pub async fn login(
     if !auth::verify_secret(&req.password, &user.password_hash) {
         return Err(ApiError::unauthorized("wrong username or password"));
     }
+    // A successful login is activity — it resets the 30-day clock.
+    db::touch_last_active(&db, &user.id)?;
     let (token, expires_at) = auth::issue_token(&state.config.token_secret, &user.id);
     Ok(Json(LoginRes {
         user_id: user.id,
@@ -272,6 +292,140 @@ pub async fn public_key(
         "user_id": user.id,
         "public_key": user.public_key,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Profile: public display name + avatar. Anyone can READ a profile;
+// only the owner (Bearer token) can change their own.
+// ---------------------------------------------------------------------------
+
+pub async fn get_profile(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(username): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:profile", client_ip(addr)),
+        30,
+        Duration::from_secs(60),
+        "profile lookups",
+    )?;
+    let db = state.db.lock().await;
+    let user = db::get_user_by_username(&db, &username)?
+        .ok_or_else(|| ApiError::not_found("no such username"))?;
+    Ok(Json(json!({
+        "username": user.username,
+        "display_name": user.display_name,
+        "has_avatar": user.avatar_path.is_some(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct DisplayNameReq {
+    pub display_name: String,
+}
+
+pub async fn set_display_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<DisplayNameReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let name = req.display_name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 32 {
+        return Err(ApiError::bad_request(
+            "display_name must be 1..=32 characters",
+        ));
+    }
+    let db = state.db.lock().await;
+    db::set_display_name(&db, &user_id, Some(&name))?;
+    db::touch_last_active(&db, &user_id)?;
+    Ok(Json(json!({ "display_name": name })))
+}
+
+/// Avatar uploads are small on purpose: a square-ish JPEG/PNG up to
+/// 512 KB, stored at <MEDIA_DIR>/avatars/<user_id>.jpg|.png and served
+/// publicly. The client should crop/resize before uploading.
+pub const AVATAR_MAX_BYTES: usize = 512 * 1024;
+
+pub async fn upload_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let ext = match content_type {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        _ => {
+            return Err(ApiError::bad_request(
+                "avatar must be image/jpeg or image/png",
+            ))
+        }
+    };
+    if body.len() > AVATAR_MAX_BYTES {
+        return Err(ApiError::bad_request("avatar too large (max 512 KB)"));
+    }
+    // Sniff the magic bytes — the header alone is not proof.
+    let is_jpeg =
+        body.len() >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF;
+    let is_png = body.len() >= 4
+        && body[0] == 0x89
+        && body[1] == 0x50
+        && body[2] == 0x4E
+        && body[3] == 0x47;
+    if (ext == "jpg" && !is_jpeg) || (ext == "png" && !is_png) {
+        return Err(ApiError::bad_request("not a JPEG or PNG image"));
+    }
+    let dir = state.media_dir.join("avatars");
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| ApiError::internal("could not create avatar directory"))?;
+    let file_name = format!("{user_id}.{ext}");
+    let rel_path = format!("avatars/{file_name}");
+    std::fs::write(dir.join(&file_name), &body)
+        .map_err(|_| ApiError::internal("could not save avatar"))?;
+    let db = state.db.lock().await;
+    db::set_avatar_path(&db, &user_id, &rel_path)?;
+    db::touch_last_active(&db, &user_id)?;
+    Ok(Json(json!({ "has_avatar": true })))
+}
+
+pub async fn get_avatar(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<Response, ApiError> {
+    let (rel_path, content_type) = {
+        let db = state.db.lock().await;
+        let user = db::get_user_by_username(&db, &username)?
+            .ok_or_else(|| ApiError::not_found("no such username"))?;
+        let rel = user
+            .avatar_path
+            .ok_or_else(|| ApiError::not_found("no avatar"))?;
+        let ct = if rel.ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        (rel, ct)
+    };
+    let bytes = std::fs::read(state.media_dir.join(&rel_path))
+        .map_err(|_| ApiError::not_found("no avatar"))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| ApiError::internal("could not build avatar response"))
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +560,184 @@ pub async fn recovery_cancel(
     let rec = db::get_open_recovery(&db, &user_id)?
         .ok_or_else(|| ApiError::not_found("no pending recovery to cancel"))?;
     db::cancel_recovery(&db, &rec.id)?;
+    db::touch_last_active(&db, &user_id)?;
     tracing::info!(user_id = %user_id, "recovery cancelled by account owner");
     Ok(Json(json!({ "status": "cancelled" })))
+}
+
+// ---------------------------------------------------------------------------
+// Groups — a group is only a named member list. A group message is one
+// envelope per OTHER member, relayed exactly like a 1-1 envelope:
+// live via the peers map when the member is online (same frame shape
+// as ws.rs: {"type":"message","from":<sender user id>,"envelope":...,
+// "id":...}), stored in SQLite when offline and delivered on their
+// next connect. The envelope itself is base64 JSON
+// {"from":<sender username>,"kind":"group","group_id":...,"text":...}
+// — the same shape the client's 1-1 envelope decoder already reads.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct CreateGroupReq {
+    pub name: String,
+    /// Usernames to add. The creator is auto-added even if not listed,
+    /// so an empty list still creates a working solo group.
+    pub members: Vec<String>,
+}
+
+pub async fn create_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<CreateGroupReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 32 {
+        return Err(ApiError::bad_request(
+            "group name must be 1..=32 characters",
+        ));
+    }
+    if req.members.len() > 49 {
+        return Err(ApiError::bad_request(
+            "a group can have at most 50 members",
+        ));
+    }
+    let db = state.db.lock().await;
+    // Resolve each username (exact match, deduped); unknown names fail
+    // the whole request so the creator knows which name was wrong.
+    let mut ids: Vec<String> = Vec::new();
+    let mut usernames: Vec<String> = Vec::new();
+    for uname in &req.members {
+        let uname = uname.trim();
+        if uname.is_empty() {
+            continue;
+        }
+        let user = db::get_user_by_username(&db, uname)?.ok_or_else(|| {
+            ApiError::bad_request(format!("unknown username: {uname}"))
+        })?;
+        if !ids.contains(&user.id) {
+            ids.push(user.id);
+            usernames.push(user.username);
+        }
+    }
+    // Creator is always a member, listed first.
+    let creator = db::get_user_by_id(&db, &user_id)?
+        .ok_or_else(|| ApiError::unauthorized("account not found"))?;
+    if !ids.contains(&creator.id) {
+        ids.insert(0, creator.id.clone());
+        usernames.insert(0, creator.username.clone());
+    }
+    if ids.len() > 50 {
+        return Err(ApiError::bad_request(
+            "a group can have at most 50 members",
+        ));
+    }
+    let group_id = uuid::Uuid::new_v4().to_string();
+    db::create_group(&db, &group_id, &name, &user_id, &ids)?;
+    db::touch_last_active(&db, &user_id)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "group_id": group_id,
+            "name": name,
+            "members": usernames,
+        })),
+    ))
+}
+
+pub async fn list_my_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let db = state.db.lock().await;
+    let groups = db::get_groups_for_user(&db, &user_id)?;
+    Ok(Json(json!({
+        "groups": groups
+            .iter()
+            .map(|g| json!({
+                "group_id": g.group_id,
+                "name": g.name,
+                "members": g.members,
+                "created_at": g.created_at,
+            }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct GroupMessageReq {
+    pub text: String,
+}
+
+pub async fn send_group_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    Json(req): Json<GroupMessageReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let text = req.text.trim().to_string();
+    if text.is_empty() || text.chars().count() > 5000 {
+        return Err(ApiError::bad_request(
+            "text must be 1..=5000 characters",
+        ));
+    }
+    // Membership + sender name + member ids, in one db lock.
+    let (sender_username, others) = {
+        let db = state.db.lock().await;
+        if !db::is_group_member(&db, &group_id, &user_id)? {
+            return Err(ApiError::forbidden(
+                "you are not a member of this group",
+            ));
+        }
+        let sender = db::get_user_by_id(&db, &user_id)?
+            .ok_or_else(|| ApiError::unauthorized("account not found"))?;
+        let mut others = db::get_group_member_ids(&db, &group_id)?;
+        others.retain(|id| id != &user_id);
+        (sender.username, others)
+    };
+    // Same envelope shape the client decodes for 1-1 messages.
+    let envelope = STANDARD.encode(
+        json!({
+            "from": sender_username,
+            "kind": "group",
+            "group_id": group_id,
+            "text": text,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let mut sent_to = 0usize;
+    for member_id in &others {
+        let envelope_id = uuid::Uuid::new_v4().to_string();
+        // Same live frame ws.rs sends for 1-1 messages.
+        let frame = json!({
+            "type": "message",
+            "from": user_id,
+            "envelope": envelope,
+            "id": envelope_id,
+        })
+        .to_string();
+        let online = {
+            let peers = state.peers.lock().await;
+            match peers.get(member_id) {
+                Some(tx) => tx.send(frame).is_ok(),
+                None => false,
+            }
+        };
+        if !online {
+            // Offline: stored, delivered (then deleted) on next connect.
+            let db = state.db.lock().await;
+            db::store_envelope(&db, &envelope_id, member_id, &user_id, &envelope)?;
+        }
+        sent_to += 1;
+    }
+    {
+        let db = state.db.lock().await;
+        db::touch_last_active(&db, &user_id)?;
+    }
+    Ok(Json(json!({ "sent_to": sent_to })))
 }

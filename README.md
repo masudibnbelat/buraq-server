@@ -17,6 +17,25 @@ no LiveKit Cloud, no paid DB, no paid hosting. SQLite on disk, HMAC
 tokens, self-hosted everything. Target: 10–100 users on the Oracle
 Cloud Always Free VPS (ARM, 4 cores / 24 GB RAM).
 
+## Account lifetime — 30-day inactivity rule
+
+**Accounts inactive for 30 days are automatically deleted; you must register again.**
+
+- Every account has a `last_active_at` timestamp. It is set at registration
+  and refreshed on every login, WebSocket connect, media upload/download,
+  and recovery cancel.
+- Once an hour the janitor deletes every user whose `last_active_at` is
+  older than 30 days — together with all their envelopes, media rows
+  (and files), and recovery requests. A deleted username can no longer
+  log in (`wrong username or password`) and can be registered again by
+  anyone.
+- Uninstalling the app **cannot** be detected by the server — there is no
+  signal when an app is deleted from a phone. The 30-day rule *is* the
+  mechanism for cleaning up abandoned accounts: register, then do nothing
+  for 30 days, and the account is gone.
+- Tokens still live 30 days, but a login (any activity) refreshes both
+  the token and the inactivity clock.
+
 ## Run locally
 
 ```bash
@@ -49,7 +68,7 @@ cargo build --release
 |---|---|---|
 | `PORT` | `3000` | Listens on `0.0.0.0:$PORT`. |
 | `DATABASE_PATH` | `data/signal.db` | SQLite file. Back it up separately, encrypted. |
-| `MEDIA_DIR` | `data/media` | Encrypted blobs + `tmp/` chunk staging. |
+| `MEDIA_DIR` | `data/media` | Encrypted blobs + `tmp/` chunk staging + `avatars/` (profile pictures). |
 | `TOKEN_SECRET` | *(random per restart)* | **Required in production.** `openssl rand -hex 32`. If unset, tokens die on every restart — by design, never a fixed default. |
 | `RUST_LOG` | `info` | `signal_axum_server=debug` for verbose logs. |
 
@@ -69,6 +88,13 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /login` | — | Returns `user_id`, `username`, `token`, `expires_at`, `recovery_pending`. |
 | `GET /users/:username/exists` | — | Exact-username check: `{"username":"...","exists":true}`. No prefix search, no listing (anti-spam, plan page 2). |
 | `GET /users/:username/public-key` | — | `{"username","user_id","public_key"}` for E2EE key exchange. |
+| `GET /users/:username/profile` | — | Public profile: `{"username","display_name": "..."\|null,"has_avatar":true}`. |
+| `GET /users/:username/avatar` | — | Raw avatar bytes (`image/jpeg` or `image/png`). 404 if the user has none. |
+| `POST /users/me/display-name` | Bearer | Set your display name: `{"display_name":"..."}` (1–32 chars). Returns `{"display_name":"..."}`. |
+| `POST /users/me/avatar` | Bearer | Upload your avatar: raw JPEG/PNG bytes (max 512 KB), `Content-Type: image/jpeg` or `image/png`. Returns `{"has_avatar":true}`. Re-upload replaces it. |
+| `POST /groups` | Bearer | Create a group: `{"name":"...","members":["username",...]}` (name 1–32 chars, max 50 members total). The creator is auto-added even if not listed, so an empty `members` list makes a solo group. Returns `201 {"group_id","name","members"}` (members include the creator). |
+| `GET /groups/mine` | Bearer | Your groups, newest first: `{"groups":[{"group_id","name","members":[usernames],"created_at"}]}`. |
+| `POST /groups/:id/messages` | Bearer | Send to a group (members only, else 403): `{"text":"..."}` (1–5000 chars). One envelope per other member — live over their WebSocket if online, stored and delivered on next connect if offline. Returns `{"sent_to":N}`. |
 | `POST /recovery/start` | — | Identify only (username + DOB). Creates a pending request. Never resets anything by itself. |
 | `POST /recovery/confirm` | — | Prove with the 12-word phrase + new password. New password takes effect **24h after confirmation**. |
 | `POST /recovery/cancel` | Bearer | Cancel a pending/confirmed recovery (the old device's escape hatch). |
@@ -76,13 +102,20 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /media/upload?kind=image\|video` | Bearer | Chunked upload of an encrypted blob (headers below). |
 | `GET /media/:id` | Bearer / `?token=` | Download once — file + row are deleted immediately after. |
 
+> **Render free tier warning:** the disk is ephemeral — avatars (and the
+> SQLite DB itself) are lost on restart/redeploy, exactly like the
+> encrypted media blobs. A display name survives only as long as the
+> database does. For permanent avatars, move `MEDIA_DIR` to persistent
+> storage (a Render paid disk, or an S3-compatible bucket) — the code
+> needs no change, only the directory.
+
 ### Rate limits (in-memory, per IP)
 
 | Route | Limit |
 |---|---|
 | `POST /register` | 5 / hour |
 | `POST /login` | 10 / 10 min (per IP + username) |
-| `GET /users/:username/exists`, `/public-key` | 30 / min |
+| `GET /users/:username/exists`, `/public-key`, `/profile` | 30 / min |
 | `POST /recovery/start`, `/recovery/confirm` | 5 / hour |
 | Over the limit → `429 {"error":"too many ... attempts — try again later"}` | |
 

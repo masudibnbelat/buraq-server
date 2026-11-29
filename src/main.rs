@@ -47,6 +47,7 @@ async fn main() {
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
     std::fs::create_dir_all(config.media_dir.join("tmp")).expect("failed to create media tmp directory");
+    std::fs::create_dir_all(config.media_dir.join("avatars")).expect("failed to create avatars directory");
 
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
@@ -57,31 +58,50 @@ async fn main() {
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older
-    // than 24h (files included). Runs in the background, never blocks
-    // requests.
+    // than 24h (files included), AND delete accounts inactive for
+    // 30+ days with all their envelopes / media / recovery requests
+    // (30-day inactivity rule — see db::delete_inactive_users).
+    // Runs in the background, never blocks requests.
     {
         let janitor = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 interval.tick().await;
-                let stale_files: Vec<String> = {
+                let (stale_files, stale_avatars): (Vec<String>, Vec<String>) = {
                     let db = janitor.db.lock().await;
+                    let mut files = Vec::new();
+                    let mut avatars = Vec::new();
                     match db::cleanup_stale(&db) {
                         Ok((envs, media)) => {
                             if envs > 0 || !media.is_empty() {
                                 tracing::info!(envelopes = envs, media = media.len(), "janitor cleaned stale rows");
                             }
-                            media
+                            files.extend(media);
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "janitor failed");
-                            Vec::new()
                         }
                     }
+                    match db::delete_inactive_users(&db) {
+                        Ok((users, media, avatar_paths)) => {
+                            if !users.is_empty() {
+                                tracing::info!(users = users.len(), media = media.len(), "janitor deleted inactive accounts (30+ days)");
+                            }
+                            files.extend(media);
+                            avatars.extend(avatar_paths);
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "janitor inactive-user cleanup failed");
+                        }
+                    }
+                    (files, avatars)
                 };
                 for id in stale_files {
                     let _ = std::fs::remove_file(janitor.media_dir.join(format!("{id}.bin")));
+                }
+                for rel in stale_avatars {
+                    let _ = std::fs::remove_file(janitor.media_dir.join(rel));
                 }
             }
         });
@@ -94,6 +114,13 @@ async fn main() {
         .route("/login", post(handlers::login))
         .route("/users/:username/exists", get(handlers::user_exists))
         .route("/users/:username/public-key", get(handlers::public_key))
+        .route("/users/:username/profile", get(handlers::get_profile))
+        .route("/users/:username/avatar", get(handlers::get_avatar))
+        .route("/users/me/display-name", post(handlers::set_display_name))
+        .route("/users/me/avatar", post(handlers::upload_avatar))
+        .route("/groups", post(handlers::create_group))
+        .route("/groups/mine", get(handlers::list_my_groups))
+        .route("/groups/:id/messages", post(handlers::send_group_message))
         .route("/recovery/start", post(handlers::recovery_start))
         .route("/recovery/confirm", post(handlers::recovery_confirm))
         .route("/recovery/cancel", post(handlers::recovery_cancel))

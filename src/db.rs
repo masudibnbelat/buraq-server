@@ -4,6 +4,13 @@
 //!   users:    id, username (unique), password_hash (Argon2id),
 //!             dob_hash (Argon2id, optional, identification only),
 //!             public_key, recovery_phrase_hash (Argon2id), created_at,
+//!             display_name (optional, shown to other users),
+//!             avatar_path (optional, relative path under MEDIA_DIR,
+//!             e.g. "avatars/<user_id>.jpg" — served publicly at
+//!             GET /users/:username/avatar),
+//!             last_active_at (unix secs — 30-day inactivity rule:
+//!             an account with no activity for 30 days is deleted
+//!             by the hourly janitor; see delete_inactive_users),
 //!             last_username_change (reserved for the Phase 4+
 //!             30-day username-change rule; unused in Phase 1)
 //!   envelopes: id, to_user_id, from_user_id, envelope (opaque
@@ -17,6 +24,13 @@
 //!             attempts, new_password_hash (Argon2id, only after the
 //!             phrase is proven), effective_at (new password becomes
 //!             live 24h after confirmation, per plan page 8).
+//!   groups:   id, name, creator_user_id, created_at. A group is only
+//!             a named member list — messages are NOT stored as group
+//!             rows; one envelope per member is relayed exactly like
+//!             a 1-1 envelope (see handlers::send_group_message).
+//!   group_members: (group_id, user_id) — PRIMARY KEY(group_id,
+//!             user_id). Empty groups (zero members) are deleted by
+//!             delete_inactive_users.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -24,6 +38,13 @@ pub const RECOVERY_DELAY_SECS: i64 = 24 * 60 * 60; // 24 hours
 pub const RECOVERY_MAX_ATTEMPTS: i64 = 5;
 pub const ENVELOPE_TTL_SECS: i64 = 7 * 24 * 60 * 60; // undelivered: 7 days
 pub const MEDIA_TTL_SECS: i64 = 24 * 60 * 60; // un-downloaded media: 24h
+/// 30-day inactivity rule (user decision, 2026-11-29): an account with
+/// no login / WebSocket / media activity for 30 days is deleted by the
+/// hourly janitor, with all its envelopes, media rows and recovery
+/// requests. The user must register again. NOTE: uninstalling the app
+/// cannot be detected by the server — this 30-day rule IS the
+/// mechanism for cleaning up abandoned accounts.
+pub const INACTIVITY_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -44,6 +65,7 @@ pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
              public_key TEXT NOT NULL,
              recovery_phrase_hash TEXT NOT NULL,
              created_at INTEGER NOT NULL,
+             last_active_at INTEGER,
              last_username_change INTEGER
          );
          CREATE TABLE IF NOT EXISTS envelopes (
@@ -71,9 +93,116 @@ pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
              new_password_hash TEXT,
              effective_at INTEGER
          );
-         CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_requests(user_id);",
+         CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_requests(user_id);
+         CREATE TABLE IF NOT EXISTS groups (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             creator_user_id TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS group_members (
+             group_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             PRIMARY KEY (group_id, user_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);",
+    )?;
+    // Migration for databases created before last_active_at existed:
+    // adding an existing column errors, so the error is ignored on
+    // purpose. Backfill from created_at so old accounts get a fair
+    // 30 days from when they registered, not instant deletion.
+    let _ = conn.execute(
+        "ALTER TABLE users ADD COLUMN last_active_at INTEGER",
+        [],
+    );
+    // Profile columns (same ignore-if-exists pattern as above).
+    let _ = conn.execute(
+        "ALTER TABLE users ADD COLUMN display_name TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE users ADD COLUMN avatar_path TEXT",
+        [],
+    );
+    conn.execute(
+        "UPDATE users SET last_active_at = created_at WHERE last_active_at IS NULL",
+        [],
     )?;
     Ok(conn)
+}
+
+/// Mark a user active now (login, WebSocket connect, media activity).
+/// Cheap single-row update; called from handlers.rs, ws.rs, media.rs.
+pub fn touch_last_active(conn: &Connection, user_id: &str) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE users SET last_active_at = ?1 WHERE id = ?2",
+        params![chrono::Utc::now().timestamp(), user_id],
+    )?;
+    Ok(())
+}
+
+/// Delete users inactive for 30+ days, cascading to everything they
+/// own. A deleted user can no longer log in (get_user_by_username
+/// finds nothing).
+/// Returns (deleted user ids, their media ids, their avatar relative
+/// paths). The caller in main.rs deletes the media + avatar FILES —
+/// db.rs does not know MEDIA_DIR, so it only returns the relative
+/// avatar paths (e.g. "avatars/<user_id>.jpg") for the caller to
+/// remove.
+pub fn delete_inactive_users(
+    conn: &Connection,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), rusqlite::Error> {
+    let cutoff = chrono::Utc::now().timestamp() - INACTIVITY_TTL_SECS;
+    let user_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM users WHERE last_active_at IS NOT NULL AND last_active_at < ?1",
+        )?;
+        let x = stmt
+            .query_map(params![cutoff], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    if user_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let mut media_ids: Vec<String> = Vec::new();
+    let mut avatar_paths: Vec<String> = Vec::new();
+    for user_id in &user_ids {
+        let owned: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM media WHERE owner_user_id = ?1")?;
+            let x = stmt
+                .query_map(params![user_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            x
+        };
+        media_ids.extend(owned);
+        // Remember the avatar file so the caller can delete it.
+        let avatar: Option<String> = conn
+            .query_row(
+                "SELECT avatar_path FROM users WHERE id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(rel) = avatar {
+            avatar_paths.push(rel);
+        }
+        conn.execute("DELETE FROM recovery_requests WHERE user_id = ?1", params![user_id])?;
+        conn.execute(
+            "DELETE FROM envelopes WHERE to_user_id = ?1 OR from_user_id = ?1",
+            params![user_id],
+        )?;
+        conn.execute("DELETE FROM media WHERE owner_user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM group_members WHERE user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+    }
+    // Groups that lost their last member die with them.
+    conn.execute(
+        "DELETE FROM groups WHERE id NOT IN (SELECT group_id FROM group_members)",
+        [],
+    )?;
+    Ok((user_ids, media_ids, avatar_paths))
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +213,8 @@ pub struct User {
     pub dob_hash: Option<String>,
     pub public_key: String,
     pub recovery_phrase_hash: String,
+    pub display_name: Option<String>,
+    pub avatar_path: Option<String>,
 }
 
 fn row_to_user(row: &rusqlite::Row) -> rusqlite::Result<User> {
@@ -94,13 +225,17 @@ fn row_to_user(row: &rusqlite::Row) -> rusqlite::Result<User> {
         dob_hash: row.get(3)?,
         public_key: row.get(4)?,
         recovery_phrase_hash: row.get(5)?,
+        display_name: row.get(6)?,
+        avatar_path: row.get(7)?,
     })
 }
 
 pub fn create_user(conn: &Connection, user: &User) -> Result<(), rusqlite::Error> {
+    // Registration counts as activity: last_active_at starts now.
+    let now = chrono::Utc::now().timestamp();
     conn.execute(
-        "INSERT INTO users (id, username, password_hash, dob_hash, public_key, recovery_phrase_hash, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO users (id, username, password_hash, dob_hash, public_key, recovery_phrase_hash, created_at, last_active_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             user.id,
             user.username,
@@ -108,7 +243,8 @@ pub fn create_user(conn: &Connection, user: &User) -> Result<(), rusqlite::Error
             user.dob_hash,
             user.public_key,
             user.recovery_phrase_hash,
-            chrono::Utc::now().timestamp(),
+            now,
+            now,
         ],
     )?;
     Ok(())
@@ -116,7 +252,7 @@ pub fn create_user(conn: &Connection, user: &User) -> Result<(), rusqlite::Error
 
 pub fn get_user_by_username(conn: &Connection, username: &str) -> Result<Option<User>, rusqlite::Error> {
     conn.query_row(
-        "SELECT id, username, password_hash, dob_hash, public_key, recovery_phrase_hash
+        "SELECT id, username, password_hash, dob_hash, public_key, recovery_phrase_hash, display_name, avatar_path
          FROM users WHERE username = ?1",
         params![username],
         row_to_user,
@@ -126,12 +262,39 @@ pub fn get_user_by_username(conn: &Connection, username: &str) -> Result<Option<
 
 pub fn get_user_by_id(conn: &Connection, id: &str) -> Result<Option<User>, rusqlite::Error> {
     conn.query_row(
-        "SELECT id, username, password_hash, dob_hash, public_key, recovery_phrase_hash
+        "SELECT id, username, password_hash, dob_hash, public_key, recovery_phrase_hash, display_name, avatar_path
          FROM users WHERE id = ?1",
         params![id],
         row_to_user,
     )
     .optional()
+}
+
+/// Set a user's public display name (1..=32 chars, validated by the
+/// handler). Pass None to clear it back to the username.
+pub fn set_display_name(
+    conn: &Connection,
+    user_id: &str,
+    name: Option<&str>,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE users SET display_name = ?1 WHERE id = ?2",
+        params![name, user_id],
+    )?;
+    Ok(())
+}
+
+/// Store the relative avatar path (e.g. "avatars/<user_id>.jpg").
+pub fn set_avatar_path(
+    conn: &Connection,
+    user_id: &str,
+    path: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE users SET avatar_path = ?1 WHERE id = ?2",
+        params![path, user_id],
+    )?;
+    Ok(())
 }
 
 pub fn set_password(conn: &Connection, user_id: &str, new_hash: &str) -> Result<(), rusqlite::Error> {
@@ -140,6 +303,126 @@ pub fn set_password(conn: &Connection, user_id: &str, new_hash: &str) -> Result<
         params![new_hash, user_id],
     )?;
     Ok(())
+}
+
+// ---- Groups ---------------------------------------------------------------
+
+/// One group row + one group_members row per id. `member_ids` must
+/// already include the creator (the handler adds them).
+pub fn create_group(
+    conn: &Connection,
+    id: &str,
+    name: &str,
+    creator_id: &str,
+    member_ids: &[String],
+) -> Result<(), rusqlite::Error> {
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO groups (id, name, creator_user_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, creator_id, now],
+    )?;
+    for uid in member_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?1, ?2)",
+            params![id, uid],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupInfo {
+    pub group_id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub created_at: i64,
+}
+
+/// All groups a user belongs to, newest first, with member usernames.
+pub fn get_groups_for_user(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<GroupInfo>, rusqlite::Error> {
+    // Scope the statement so its borrow of `conn` ends before the
+    // per-group member queries below (same pattern as
+    // take_pending_envelopes).
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT g.id, g.name, g.created_at FROM groups g
+             JOIN group_members gm ON gm.group_id = g.id
+             WHERE gm.user_id = ?1 ORDER BY g.created_at DESC",
+        )?;
+        let x = stmt
+            .query_map(params![user_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    let mut out = Vec::new();
+    for (id, name, created_at) in rows {
+        let members = {
+            let mut stmt = conn.prepare(
+                "SELECT u.username FROM group_members gm
+                 JOIN users u ON u.id = gm.user_id
+                 WHERE gm.group_id = ?1 ORDER BY u.username ASC",
+            )?;
+            let x = stmt
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            x
+        };
+        out.push(GroupInfo {
+            group_id: id,
+            name,
+            members,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// User ids of a group's members (sender excluded by the caller).
+pub fn get_group_member_ids(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id FROM group_members WHERE group_id = ?1",
+    )?;
+    let x = stmt
+        .query_map(params![group_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(x)
+}
+
+pub fn is_group_member(
+    conn: &Connection,
+    group_id: &str,
+    user_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+        params![group_id, user_id],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+pub fn get_group_name(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT name FROM groups WHERE id = ?1",
+        params![group_id],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 // ---- Envelopes (offline relay) ------------------------------------------

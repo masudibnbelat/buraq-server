@@ -56,6 +56,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         let mut peers = state.peers.lock().await;
         peers.insert(user_id.clone(), tx);
     }
+    // Connecting is activity — it resets the 30-day inactivity clock.
+    {
+        let db = state.db.lock().await;
+        let _ = db::touch_last_active(&db, &user_id);
+    }
     tracing::info!(user_id = %user_id, "websocket connected");
 
     // Deliver anything stored while this user was offline, then delete it.

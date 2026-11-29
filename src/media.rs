@@ -112,6 +112,8 @@ pub async fn upload_chunk(
     {
         let db = state.db.lock().await;
         crate::db::store_media(&db, &media_id, &user_id, &kind, assembled.len() as i64)?;
+        // Uploading is activity — it resets the 30-day clock.
+        let _ = crate::db::touch_last_active(&db, &user_id);
     }
     tracing::info!(media_id = %media_id, kind = %kind, size = assembled.len(), "media uploaded (encrypted blob)");
     Ok(Json(json!({
@@ -128,7 +130,11 @@ pub async fn download(
     Query(query): Query<HashMap<String, String>>,
     Path(media_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _user_id = require_auth(&state, &headers, &query)?;
+    let user_id = require_auth(&state, &headers, &query)?;
+    {
+        let db = state.db.lock().await;
+        let _ = crate::db::touch_last_active(&db, &user_id);
+    }
     let (kind, size) = {
         let db = state.db.lock().await;
         match crate::db::get_media(&db, &media_id)? {
