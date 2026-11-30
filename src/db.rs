@@ -284,6 +284,24 @@ pub fn set_display_name(
     Ok(())
 }
 
+/// Change a user's username. All relations use the stable user id,
+/// never the username, so this is one row: the name + the change
+/// timestamp (last_username_change is reserved for a future 30-day
+/// change rule — written now, not enforced yet). Returns false when
+/// no such user id exists. The UNIQUE constraint on username is the
+/// backstop against races; callers check taken-ness first.
+pub fn set_username(
+    conn: &Connection,
+    user_id: &str,
+    new_username: &str,
+) -> Result<bool, rusqlite::Error> {
+    let changed = conn.execute(
+        "UPDATE users SET username = ?1, last_username_change = ?2 WHERE id = ?3",
+        params![new_username, chrono::Utc::now().timestamp(), user_id],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Store the relative avatar path (e.g. "avatars/<user_id>.jpg").
 pub fn set_avatar_path(
     conn: &Connection,

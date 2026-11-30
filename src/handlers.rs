@@ -326,6 +326,11 @@ pub struct DisplayNameReq {
     pub display_name: String,
 }
 
+#[derive(Deserialize)]
+pub struct UsernameReq {
+    pub username: String,
+}
+
 pub async fn set_display_name(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -343,6 +348,40 @@ pub async fn set_display_name(
     db::set_display_name(&db, &user_id, Some(&name))?;
     db::touch_last_active(&db, &user_id)?;
     Ok(Json(json!({ "display_name": name })))
+}
+
+/// Change my own username. Same rules as registration (4-32 chars,
+/// lowercase letters/digits/dot/underscore, must not start with a
+/// digit). The token carries the user id, not the username, so it
+/// stays valid after the change — no re-login. Old invite links
+/// (/invite/<old>) stop working; the new one is /invite/<new>.
+/// No cooldown is enforced yet (last_username_change is written for
+/// the future 30-day rule).
+pub async fn set_username(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<UsernameReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let new_username = req.username.trim().to_lowercase();
+    auth::validate_username(&new_username)?;
+    let db = state.db.lock().await;
+    let me = db::get_user_by_id(&db, &user_id)?
+        .ok_or_else(|| ApiError::unauthorized("unknown user — log in again"))?;
+    if me.username == new_username {
+        return Ok(Json(json!({ "username": me.username })));
+    }
+    if let Some(other) = db::get_user_by_username(&db, &new_username)? {
+        if other.id != user_id {
+            return Err(ApiError::conflict("that username is already taken"));
+        }
+    }
+    if !db::set_username(&db, &user_id, &new_username)? {
+        return Err(ApiError::unauthorized("unknown user — log in again"));
+    }
+    db::touch_last_active(&db, &user_id)?;
+    Ok(Json(json!({ "username": new_username })))
 }
 
 /// Avatar uploads are small on purpose: a square-ish JPEG/PNG up to
