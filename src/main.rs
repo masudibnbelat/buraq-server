@@ -14,11 +14,16 @@
 
 mod auth;
 mod db;
+mod delivery;
 mod errors;
 mod handlers;
 mod media;
 mod ratelimit;
+mod recovery;
+mod share;
 mod state;
+mod stories;
+mod userform;
 mod ws;
 
 use axum::{
@@ -45,6 +50,9 @@ async fn main() {
 
     let config = Arc::new(Config::from_env());
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
+    stories::ensure_story_tables(&conn).expect("failed to create story tables");
+    share::init_share_tables(&conn).expect("failed to init share tables");
+    recovery::init_recovery_secret_column(&conn).expect("failed to add recovery secret column");
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
     std::fs::create_dir_all(config.media_dir.join("tmp")).expect("failed to create media tmp directory");
     std::fs::create_dir_all(config.media_dir.join("avatars")).expect("failed to create avatars directory");
@@ -95,6 +103,22 @@ async fn main() {
                             tracing::error!(error = %e, "janitor inactive-user cleanup failed");
                         }
                     }
+                    match stories::delete_expired_stories(&db) {
+                        Ok(ids) => {
+                            for id in ids {
+                                let _ = std::fs::remove_file(janitor.media_dir.join("stories").join(format!("{id}.bin")));
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "janitor story cleanup failed"),
+                    }
+                    match share::cleanup_expired_shares(&db) {
+                        Ok(n) => {
+                            if n > 0 {
+                                tracing::info!(shares = n, "janitor cleaned expired share sessions");
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "janitor share cleanup failed"),
+                    }
                     (files, avatars)
                 };
                 for id in stale_files {
@@ -125,6 +149,20 @@ async fn main() {
         .route("/recovery/start", post(handlers::recovery_start))
         .route("/recovery/confirm", post(handlers::recovery_confirm))
         .route("/recovery/cancel", post(handlers::recovery_cancel))
+        .route("/auth/user-form", post(userform::user_form))
+        .route("/users/me/fcm-token", post(delivery::set_fcm_token_handler))
+        .route("/receipts", post(delivery::receipt_handler))
+        .route("/stories", post(stories::create_story))
+        .route("/stories/feed", get(stories::list_feed))
+        .route("/stories/:id/view", post(stories::view_story))
+        .route("/stories/:id/viewers", get(stories::list_viewers))
+        .route("/stories/:id/media", get(stories::get_story_media))
+        .route("/stories/:id", axum::routing::delete(stories::delete_story))
+        .route("/share/create", post(share::create_share))
+        .route("/share/join", post(share::join_share))
+        .route("/share/revoke", post(share::revoke_share))
+        .route("/recovery/secret/set", post(recovery::set_secret))
+        .route("/recovery/secret/confirm", post(recovery::confirm_secret))
         .route("/ws", get(ws::ws_handler))
         .route("/media/upload", post(media::upload_chunk))
         .route("/media/:id", get(media::download))

@@ -5,8 +5,17 @@
 //!   `envelope` is the sender's E2EE ciphertext. The server forwards it
 //!   verbatim if the recipient is online, otherwise stores it in SQLite
 //!   and deletes it on delivery. It is NEVER logged and NEVER decrypted.
+//!   `id` is the client's UUID `client_msg_id` (v1.0.0): the server
+//!   records it in `sent_envelopes` (delivery.rs) and answers `sent`
+//!   WITHOUT re-forwarding when the same id arrives again — a retry
+//!   after a crash or a reconnect can never duplicate the message.
 //! * Client sends `{"type":"ack","id":"<envelope-id>"}` after receiving
 //!   an envelope — the stored copy (if any) is deleted.
+//! * Client sends `{"type":"delivered","id":"...","to":"<sender username>"}`
+//!   when an envelope reaches its device, and `{"type":"read",...}`
+//!   when the chat is opened. The server forwards each to the
+//!   original sender (live, or recorded for their next connect) so
+//!   the sender's ticks are real — never synthesised.
 //! * `{"type":"typing","to":"<username>"}` and
 //!   `{"type":"signal","to":"<username>","payload":{...}}` (call
 //!   setup SDP/ICE for Phase 3) are forwarded live-only, never stored.
@@ -16,12 +25,13 @@
 //! Frames the server sends:
 //!   {"type":"message","from":"<user-id>","envelope":"...","id":"..."}
 //!   {"type":"sent"|"queued","id":"..."}   — ack for a send
+//!   {"type":"delivered"|"read","id":"...","from":"<reader user-id>","by":"<reader username>"}
 //!   {"type":"typing","from":"<user-id>"}
 //!   {"type":"signal","from":"<user-id>","payload":{...}}
 //!   {"type":"recovery_warning","message":"..."} — sent on connect when
 //!   a recovery is pending on this account (old-device warning).
 
-use crate::{db, errors::ApiError, state::AppState};
+use crate::{db, delivery, errors::ApiError, state::AppState};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -86,6 +96,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
     }
     if !pending.is_empty() {
         tracing::info!(user_id = %user_id, count = pending.len(), "delivered stored envelopes");
+    }
+
+    // Deliver any delivered/read receipts that arrived while this
+    // user was offline (recorded by delivery.rs), then delete them.
+    // The client must already know the sender username for the
+    // `by` field — it is looked up here, not trusted from the wire.
+    let pending_receipts: Vec<(String, String, String)> = {
+        let db = state.db.lock().await;
+        let _ = delivery::ensure_delivery_tables(&db);
+        delivery::take_pending_receipts(&db, &user_id).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "failed to load pending receipts");
+            Vec::new()
+        })
+    };
+    for (envelope_id, by_user_id, kind) in &pending_receipts {
+        let by_username = {
+            let db = state.db.lock().await;
+            db::get_user_by_id(&db, by_user_id)
+                .ok()
+                .flatten()
+                .map(|u| u.username)
+                .unwrap_or_default()
+        };
+        let frame = json!({
+            "type": kind,
+            "id": envelope_id,
+            "from": by_user_id,
+            "by": by_username,
+        })
+        .to_string();
+        if sender.send(Message::Text(frame)).await.is_err() {
+            break;
+        }
     }
 
     // Warn about a pending recovery (old-device warning, plan page 8).
@@ -162,6 +205,10 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
             if envelope.len() > 1024 * 1024 {
                 return Err(ApiError::bad_request("envelope too large (max 1 MB)"));
             }
+            // v1.0.0: `id` is the client's UUID `client_msg_id`.
+            // A retry of the same id (offline flush, reconnect
+            // replay) is answered `sent` and NOT re-forwarded or
+            // re-stored — the recipient never sees a duplicate.
             let envelope_id = if client_id.is_empty() {
                 uuid::Uuid::new_v4().to_string()
             } else {
@@ -174,6 +221,14 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     .map(|u| u.id)
                     .ok_or_else(|| ApiError::not_found("no such username"))?
             };
+            {
+                let db = state.db.lock().await;
+                if delivery::already_seen(&db, &envelope_id) {
+                    reply(state, from_user_id, &json!({"type": "sent", "id": envelope_id})).await;
+                    return Ok(());
+                }
+                delivery::record_sent(&db, &envelope_id, &to_user_id, from_user_id)?;
+            }
             let frame = json!({
                 "type": "message",
                 "from": from_user_id,
@@ -192,8 +247,50 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                 reply(state, from_user_id, &json!({"type": "sent", "id": envelope_id})).await;
             } else {
                 let db = state.db.lock().await;
-                db::store_envelope(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
+                delivery::store_envelope_dedup(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
                 reply(state, from_user_id, &json!({"type": "queued", "id": envelope_id})).await;
+            }
+        }
+        "delivered" | "read" => {
+            // Real receipt for the ORIGINAL sender: the client sends
+            // the sender's username in `to`, the server resolves it
+            // to a user id (never trusts a client-supplied id) and
+            // forwards {"type": kind, "id", "from": <reader id>,
+            // "by": <reader username>}. Recorded too, so an offline
+            // sender still gets the tick on their next connect.
+            // `read` also implies `delivered` — the client shows the
+            // higher of the two, so no second frame is needed.
+            let to_username = value
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("receipt needs \"to\""))?;
+            if client_id.is_empty() {
+                return Err(ApiError::bad_request("receipt needs \"id\""));
+            }
+            let (to_user_id, by_username) = {
+                let db = state.db.lock().await;
+                let to_user_id = db::get_user_by_username(&db, to_username)?
+                    .map(|u| u.id)
+                    .ok_or_else(|| ApiError::not_found("no such username"))?;
+                let by_username = db::get_user_by_id(&db, from_user_id)?
+                    .map(|u| u.username)
+                    .unwrap_or_default();
+                (to_user_id, by_username)
+            };
+            {
+                let db = state.db.lock().await;
+                delivery::record_receipt(&db, &client_id, from_user_id, msg_type)?;
+            }
+            let frame = json!({
+                "type": msg_type,
+                "id": client_id,
+                "from": from_user_id,
+                "by": by_username,
+            })
+            .to_string();
+            let peers = state.peers.lock().await;
+            if let Some(tx) = peers.get(&to_user_id) {
+                let _ = tx.send(frame);
             }
         }
         "ack" => {

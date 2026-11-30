@@ -1,0 +1,559 @@
+//! Server-backed stories (Phase 2).
+//!
+//! Endpoints (wired by the coordinator in `main.rs` — see the
+//! Phase 2 patch text; this file alone adds no routes):
+//!   POST   /stories                 create (text / photo / video)
+//!   GET    /stories/feed            stories I am allowed to see
+//!   POST   /stories/:id/view        record a view (idempotent)
+//!   GET    /stories/:id/viewers     author only
+//!   GET    /stories/:id/media       story media bytes (NOT download-once)
+//!   DELETE /stories/:id             author only
+//!
+//! Rules enforced HERE, never left to the client:
+//!   * 24h expiry — feed and view/media refuse expired stories, and
+//!     `delete_expired_stories` (hourly janitor, wired in main.rs)
+//!     removes their rows + files.
+//!   * Audience — `public` = any logged-in user; `friends` /
+//!     `specific` = only the user ids in `story_visible_to` (plus the
+//!     author). The server has NO friend graph — friend requests are
+//!     local-only on the client — so for `friends` the client sends
+//!     its accepted-chat snapshot as `visible_to` at post time. That
+//!     snapshot is what the server enforces; a user accepted AFTER
+//!     the story was posted does not retroactively gain access.
+//!   * View count + viewer list come from `story_views`.
+//!
+//! Media: a photo/video story references a chunked upload made first
+//! via POST /media/upload (kind image|video). Creating the story
+//! CLAIMS that upload — the bytes move to
+//! `<MEDIA_DIR>/stories/<story_id>.bin` and the download-once media
+//! row is deleted — because GET /media/:id deletes its file after ONE
+//! download, which would break a story every allowed viewer must be
+//! able to watch. Story media is served by GET /stories/:id/media
+//! and is deleted only when the story expires or is deleted.
+
+use crate::{
+    db::{self, User},
+    errors::ApiError,
+    handlers::require_auth,
+    state::AppState,
+};
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
+    Json,
+};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+
+pub const STORY_TTL_SECS: i64 = 24 * 60 * 60; // 24 hours
+pub const STORY_TEXT_MAX_CHARS: usize = 200;
+
+/// DDL for the story tables. Called once at startup (coordinator
+/// patch: in `main.rs`, right after `db::init_db`) — also safe to
+/// call on an existing database, every statement is IF NOT EXISTS.
+pub fn ensure_story_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stories (
+             id TEXT PRIMARY KEY,
+             author_user_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             text TEXT NOT NULL DEFAULT '',
+             media_path TEXT,
+             visibility TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_stories_author ON stories(author_user_id);
+         CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
+         CREATE TABLE IF NOT EXISTS story_visible_to (
+             story_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             PRIMARY KEY (story_id, user_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_story_visible_user ON story_visible_to(user_id);
+         CREATE TABLE IF NOT EXISTS story_views (
+             story_id TEXT NOT NULL,
+             viewer_user_id TEXT NOT NULL,
+             viewed_at INTEGER NOT NULL,
+             PRIMARY KEY (story_id, viewer_user_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_story_views_story ON story_views(story_id);",
+    )?;
+    Ok(())
+}
+
+/// Hourly janitor: delete expired stories and their audience/view
+/// rows. Returns the story ids whose media files the caller must
+/// remove from `<MEDIA_DIR>/stories/<id>.bin` (db.rs never touches
+/// the filesystem, same pattern as `cleanup_stale`).
+pub fn delete_expired_stories(
+    conn: &Connection,
+) -> Result<Vec<String>, rusqlite::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM stories WHERE expires_at <= ?1")?;
+        let x = stmt
+            .query_map(params![now], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    for id in &ids {
+        conn.execute("DELETE FROM story_views WHERE story_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM story_visible_to WHERE story_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM stories WHERE id = ?1", params![id])?;
+    }
+    Ok(ids)
+}
+
+// ---- Row / JSON ------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct StoryRow {
+    id: String,
+    author_user_id: String,
+    kind: String,
+    text: String,
+    media_path: Option<String>,
+    visibility: String,
+    created_at: i64,
+    expires_at: i64,
+}
+
+fn row_to_story(row: &rusqlite::Row) -> rusqlite::Result<StoryRow> {
+    Ok(StoryRow {
+        id: row.get(0)?,
+        author_user_id: row.get(1)?,
+        kind: row.get(2)?,
+        text: row.get(3)?,
+        media_path: row.get(4)?,
+        visibility: row.get(5)?,
+        created_at: row.get(6)?,
+        expires_at: row.get(7)?,
+    })
+}
+
+fn get_story(conn: &Connection, id: &str) -> Result<Option<StoryRow>, rusqlite::Error> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at
+         FROM stories WHERE id = ?1",
+        params![id],
+        row_to_story,
+    )
+    .optional()
+}
+
+fn view_count(conn: &Connection, story_id: &str) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM story_views WHERE story_id = ?1",
+        params![story_id],
+        |row| row.get(0),
+    )
+}
+
+fn viewed_by(conn: &Connection, story_id: &str, user_id: &str) -> Result<bool, rusqlite::Error> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM story_views WHERE story_id = ?1 AND viewer_user_id = ?2",
+        params![story_id, user_id],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Audience check. The author always can. Public = any logged-in
+/// user. Friends / specific = membership in `story_visible_to`.
+fn can_view(conn: &Connection, story: &StoryRow, viewer_id: &str) -> Result<bool, rusqlite::Error> {
+    if story.author_user_id == viewer_id {
+        return Ok(true);
+    }
+    if story.visibility == "public" {
+        return Ok(true);
+    }
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM story_visible_to WHERE story_id = ?1 AND user_id = ?2",
+        params![story.id, viewer_id],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn story_json(
+    conn: &Connection,
+    story: &StoryRow,
+    viewer_id: &str,
+) -> Result<serde_json::Value, rusqlite::Error> {
+    let author: Option<User> = db::get_user_by_id(conn, &story.author_user_id)?;
+    let (username, display_name, has_avatar) = match author {
+        Some(u) => (
+            u.username,
+            u.display_name,
+            u.avatar_path.is_some(),
+        ),
+        None => ("unknown".to_string(), None, false),
+    };
+    Ok(json!({
+        "id": story.id,
+        "author_username": username,
+        "author_display_name": display_name,
+        "author_has_avatar": has_avatar,
+        "kind": story.kind,
+        "text": story.text,
+        "media_url": story.media_path.as_ref().map(|_| format!("/stories/{}/media", story.id)),
+        "visibility": story.visibility,
+        "created_at": story.created_at,
+        "expires_at": story.expires_at,
+        "view_count": view_count(conn, &story.id)?,
+        "viewed_by_me": viewed_by(conn, &story.id, viewer_id)?,
+    }))
+}
+
+// ---- Create ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct CreateStoryReq {
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub visible_to: Vec<String>,
+    #[serde(default)]
+    pub media_id: Option<String>,
+}
+
+pub async fn create_story(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<CreateStoryReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let kind = req.kind.trim().to_lowercase();
+    if kind != "text" && kind != "photo" && kind != "video" {
+        return Err(ApiError::bad_request("kind must be text, photo or video"));
+    }
+    let visibility = if req.visibility.trim().is_empty() {
+        "public".to_string()
+    } else {
+        req.visibility.trim().to_lowercase()
+    };
+    if visibility != "public" && visibility != "friends" && visibility != "specific" {
+        return Err(ApiError::bad_request(
+            "visibility must be public, friends or specific",
+        ));
+    }
+    let text = req.text.trim().to_string();
+    if kind == "text" {
+        if text.is_empty() || text.chars().count() > STORY_TEXT_MAX_CHARS {
+            return Err(ApiError::bad_request(
+                "text stories need 1..=200 characters",
+            ));
+        }
+    }
+    if kind != "text" && req.media_id.is_none() {
+        return Err(ApiError::bad_request(
+            "photo/video stories need a media_id from POST /media/upload",
+        ));
+    }
+
+    // Resolve the audience usernames to user ids BEFORE inserting.
+    // `specific` needs at least one real user; `friends` may be an
+    // empty snapshot (author-only story); `public` ignores the list.
+    let mut audience_ids: Vec<String> = Vec::new();
+    {
+        let db = state.db.lock().await;
+        if visibility == "specific" {
+            if req.visible_to.is_empty() {
+                return Err(ApiError::bad_request(
+                    "specific stories need at least one contact",
+                ));
+            }
+            for uname in &req.visible_to {
+                let u = uname.trim().to_lowercase();
+                if u.is_empty() {
+                    continue;
+                }
+                let user = db::get_user_by_username(&db, &u)?
+                    .ok_or_else(|| {
+                        ApiError::bad_request(format!("unknown username: {u}"))
+                    })?;
+                if user.id != user_id && !audience_ids.contains(&user.id) {
+                    audience_ids.push(user.id);
+                }
+            }
+            if audience_ids.is_empty() {
+                return Err(ApiError::bad_request(
+                    "specific stories need at least one real contact",
+                ));
+            }
+        } else if visibility == "friends" {
+            for uname in &req.visible_to {
+                let u = uname.trim().to_lowercase();
+                if u.is_empty() {
+                    continue;
+                }
+                if let Some(user) = db::get_user_by_username(&db, &u)? {
+                    if user.id != user_id && !audience_ids.contains(&user.id) {
+                        audience_ids.push(user.id);
+                    }
+                }
+                // Unknown names in a friends snapshot are skipped, not
+                // rejected — the snapshot may be stale after a rename.
+            }
+        }
+    }
+
+    let story_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + STORY_TTL_SECS;
+    let media_path: Option<String> = if kind == "text" {
+        None
+    } else {
+        Some(format!("stories/{story_id}.bin"))
+    };
+
+    // Claim the uploaded media: move its bytes under the story id and
+    // delete the download-once row, so every allowed viewer can watch.
+    if let Some(media_id) = &req.media_id {
+        let (owner, media_kind, _size) = {
+            let db = state.db.lock().await;
+            match db::get_media(&db, media_id)? {
+                Some(v) => v,
+                None => {
+                    return Err(ApiError::bad_request(
+                        "media_id not found or already downloaded — upload it again",
+                    ))
+                }
+            }
+        };
+        if owner != user_id {
+            return Err(ApiError::forbidden("that media upload is not yours"));
+        }
+        let want = if kind == "photo" { "image" } else { "video" };
+        if media_kind != want {
+            return Err(ApiError::bad_request(format!(
+                "media kind {media_kind} does not match story kind {kind}"
+            )));
+        }
+        let src = state.media_dir.join(format!("{media_id}.bin"));
+        let bytes = std::fs::read(&src)
+            .map_err(|_| ApiError::bad_request("uploaded media file is gone"))?;
+        let dir = state.media_dir.join("stories");
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ApiError::internal("could not create stories directory"))?;
+        std::fs::write(dir.join(format!("{story_id}.bin")), &bytes)
+            .map_err(|_| ApiError::internal("could not store story media"))?;
+        let _ = std::fs::remove_file(&src);
+        let db = state.db.lock().await;
+        db::delete_media(&db, media_id)?;
+    }
+
+    let created = {
+        let db = state.db.lock().await;
+        db.execute(
+            "INSERT INTO stories (id, author_user_id, kind, text, media_path, visibility, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                story_id,
+                user_id,
+                kind,
+                text,
+                media_path,
+                visibility,
+                now,
+                expires_at,
+            ],
+        )?;
+        for uid in &audience_ids {
+            db.execute(
+                "INSERT OR IGNORE INTO story_visible_to (story_id, user_id) VALUES (?1, ?2)",
+                params![story_id, uid],
+            )?;
+        }
+        db::touch_last_active(&db, &user_id)?;
+        let story = get_story(&db, &story_id)?
+            .ok_or_else(|| ApiError::internal("story vanished after insert"))?;
+        story_json(&db, &story, &user_id)?
+    };
+    tracing::info!(story_id = %story_id, kind = %kind, visibility = %visibility, "story created");
+    Ok((StatusCode::CREATED, Json(json!({ "story": created }))))
+}
+
+// ---- Feed ------------------------------------------------------------------
+
+pub async fn list_feed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let now = chrono::Utc::now().timestamp();
+    let db = state.db.lock().await;
+    let rows = {
+        let mut stmt = db.prepare(
+            "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at
+             FROM stories WHERE expires_at > ?1 ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let x = stmt
+            .query_map(params![now], row_to_story)?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    let mut out = Vec::new();
+    for story in &rows {
+        if can_view(&db, story, &user_id)? {
+            out.push(story_json(&db, story, &user_id)?);
+        }
+    }
+    Ok(Json(json!({ "stories": out })))
+}
+
+// ---- View / viewers --------------------------------------------------------
+
+pub async fn view_story(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(story_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let now = chrono::Utc::now().timestamp();
+    let db = state.db.lock().await;
+    let story = get_story(&db, &story_id)?
+        .ok_or_else(|| ApiError::not_found("no such story"))?;
+    if story.expires_at <= now {
+        return Err(ApiError::not_found("story has expired"));
+    }
+    if !can_view(&db, &story, &user_id)? {
+        return Err(ApiError::forbidden("this story is not shared with you"));
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO story_views (story_id, viewer_user_id, viewed_at) VALUES (?1, ?2, ?3)",
+        params![story_id, user_id, now],
+    )?;
+    db::touch_last_active(&db, &user_id)?;
+    Ok(Json(json!({
+        "view_count": view_count(&db, &story_id)?,
+    })))
+}
+
+#[derive(Serialize)]
+struct ViewerOut {
+    username: String,
+    display_name: Option<String>,
+    has_avatar: bool,
+    viewed_at: i64,
+}
+
+pub async fn list_viewers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(story_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let db = state.db.lock().await;
+    let story = get_story(&db, &story_id)?
+        .ok_or_else(|| ApiError::not_found("no such story"))?;
+    if story.author_user_id != user_id {
+        return Err(ApiError::forbidden("only the author can see viewers"));
+    }
+    let rows = {
+        let mut stmt = db.prepare(
+            "SELECT sv.viewer_user_id, sv.viewed_at FROM story_views sv
+             WHERE sv.story_id = ?1 ORDER BY sv.viewed_at ASC",
+        )?;
+        let x = stmt
+            .query_map(params![story_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    let mut out = Vec::new();
+    for (viewer_id, viewed_at) in rows {
+        if let Some(u) = db::get_user_by_id(&db, &viewer_id)? {
+            out.push(ViewerOut {
+                username: u.username,
+                display_name: u.display_name,
+                has_avatar: u.avatar_path.is_some(),
+                viewed_at,
+            });
+        }
+    }
+    Ok(Json(json!({ "viewers": out })))
+}
+
+// ---- Media + delete --------------------------------------------------------
+
+pub async fn get_story_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(story_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let now = chrono::Utc::now().timestamp();
+    let (kind, media_path) = {
+        let db = state.db.lock().await;
+        let story = get_story(&db, &story_id)?
+            .ok_or_else(|| ApiError::not_found("no such story"))?;
+        if story.expires_at <= now {
+            return Err(ApiError::not_found("story has expired"));
+        }
+        if !can_view(&db, &story, &user_id)? {
+            return Err(ApiError::forbidden("this story is not shared with you"));
+        }
+        match story.media_path {
+            Some(p) => (story.kind, p),
+            None => return Err(ApiError::not_found("text stories have no media")),
+        }
+    };
+    let bytes = std::fs::read(state.media_dir.join(&media_path))
+        .map_err(|_| ApiError::not_found("story media file is gone"))?;
+    let content_type = if kind == "video" { "video/mp4" } else { "image/jpeg" };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError::internal(format!("cannot build response: {e}")))
+}
+
+pub async fn delete_story(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(story_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let media_path = {
+        let db = state.db.lock().await;
+        let story = get_story(&db, &story_id)?
+            .ok_or_else(|| ApiError::not_found("no such story"))?;
+        if story.author_user_id != user_id {
+            return Err(ApiError::forbidden("only the author can delete a story"));
+        }
+        db.execute(
+            "DELETE FROM story_views WHERE story_id = ?1",
+            params![story_id],
+        )?;
+        db.execute(
+            "DELETE FROM story_visible_to WHERE story_id = ?1",
+            params![story_id],
+        )?;
+        db.execute("DELETE FROM stories WHERE id = ?1", params![story_id])?;
+        story.media_path
+    };
+    if let Some(rel) = media_path {
+        let _ = std::fs::remove_file(state.media_dir.join(rel));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}

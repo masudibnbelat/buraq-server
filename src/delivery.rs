@@ -1,0 +1,367 @@
+//! Delivery, dedup and read receipts (Phase 1, v1.0.0).
+//!
+//! Everything in this file is new in v1.0.0 and lives here — NOT in
+//! handlers.rs / db.rs / main.rs — so the coordinator can wire it in
+//! with a small patch (see the Phase 1 report for the exact text).
+//!
+//! Tables (created lazily by [`ensure_delivery_tables`], so an
+//! existing database upgrades itself on the next connection):
+//! * `sent_envelopes` — every `client_msg_id` the server has ever
+//!   accepted, with sender + recipient. A retry that re-sends the
+//!   same id (offline queue flush after a crash, reconnect replay)
+//!   is answered `sent` again WITHOUT re-forwarding or re-storing
+//!   the envelope — the recipient never sees a duplicate.
+//! * `delivery_receipts` — (envelope_id, user_id, kind) rows for
+//!   `delivered` / `read` receipts, so a receipt is never lost if
+//!   the sender is offline when it arrives (they are re-sent on
+//!   their next connect — see `take_pending_receipts`).
+//! * `fcm_tokens` — one FCM device token per user (latest wins).
+//!   Used ONLY by [`try_send_fcm_push`].
+//!
+//! FCM — HONEST STUB: [`try_send_fcm_push`] does NOT send anything.
+//! Real FCM HTTP v1 delivery needs a Google service-account OAuth2
+//! token + an HTTP client, which this server does not vendor. It
+//! returns `FcmOutcome::NotConfigured` unless BOTH env vars are set
+//! (`FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_JSON`), and even then
+//! it only logs that a push *would* be sent — the actual send is
+//! still TODO and must be implemented (or the Render deploy must
+//! gain a push worker) before anyone claims closed-app push works.
+//! Until then: a message/call to a fully-closed app is delivered
+//! the next time the app opens. Nothing here fakes a delivery.
+
+use crate::{
+    db,
+    errors::ApiError,
+    handlers::require_auth,
+    state::AppState,
+};
+use axum::{
+    extract::{Query, State},
+    http::HeaderMap,
+    Json,
+};
+use rusqlite::{params, Connection};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// CREATE TABLE IF NOT EXISTS for the three tables above. Idempotent
+/// — safe to call on every connection / receipt.
+pub fn ensure_delivery_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sent_envelopes (
+             client_msg_id TEXT PRIMARY KEY,
+             to_user_id TEXT NOT NULL,
+             from_user_id TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS delivery_receipts (
+             envelope_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (envelope_id, user_id, kind)
+         );
+         CREATE TABLE IF NOT EXISTS fcm_tokens (
+             user_id TEXT PRIMARY KEY,
+             token TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Dedup (client_msg_id)
+// ---------------------------------------------------------------------------
+
+/// True when this client message id was already accepted (forwarded
+/// live or stored offline). Callers must answer `sent` and do
+/// nothing else.
+pub fn already_seen(conn: &Connection, client_msg_id: &str) -> bool {
+    if client_msg_id.is_empty() {
+        return false;
+    }
+    let _ = ensure_delivery_tables(conn);
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sent_envelopes WHERE client_msg_id = ?1",
+            params![client_msg_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    n > 0
+}
+
+/// Record a client message id as accepted. INSERT OR IGNORE so a
+/// concurrent retry cannot error.
+pub fn record_sent(
+    conn: &Connection,
+    client_msg_id: &str,
+    to_user_id: &str,
+    from_user_id: &str,
+) -> Result<(), rusqlite::Error> {
+    let _ = ensure_delivery_tables(conn);
+    conn.execute(
+        "INSERT OR IGNORE INTO sent_envelopes
+         (client_msg_id, to_user_id, from_user_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            client_msg_id,
+            to_user_id,
+            from_user_id,
+            chrono::Utc::now().timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Store an offline envelope, deduped: returns Ok(false) — and
+/// stores nothing — when the id was already seen. The caller then
+/// just replies `sent`/`queued` for the original.
+pub fn store_envelope_dedup(
+    conn: &Connection,
+    id: &str,
+    to_user_id: &str,
+    from_user_id: &str,
+    envelope: &str,
+) -> Result<bool, rusqlite::Error> {
+    if already_seen(conn, id) {
+        return Ok(false);
+    }
+    record_sent(conn, id, to_user_id, from_user_id)?;
+    db::store_envelope(conn, id, to_user_id, from_user_id, envelope)?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Receipts (delivered / read)
+// ---------------------------------------------------------------------------
+
+/// Record a delivered/read receipt (idempotent — same receipt twice
+/// is one row). The sender picks pending receipts up on connect.
+pub fn record_receipt(
+    conn: &Connection,
+    envelope_id: &str,
+    by_user_id: &str,
+    kind: &str,
+) -> Result<(), rusqlite::Error> {
+    let _ = ensure_delivery_tables(conn);
+    conn.execute(
+        "INSERT OR IGNORE INTO delivery_receipts
+         (envelope_id, user_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![envelope_id, by_user_id, kind, chrono::Utc::now().timestamp()],
+    )?;
+    Ok(())
+}
+
+/// Receipts waiting for a user (they were offline when the receipt
+/// arrived), deleted on pickup — same take-and-delete pattern as
+/// envelopes in db.rs.
+pub fn take_pending_receipts(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<(String, String, String)>, rusqlite::Error> {
+    // (envelope_id, by_user_id, kind)
+    let _ = ensure_delivery_tables(conn);
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT envelope_id, user_id, kind FROM delivery_receipts
+             WHERE user_id != ?1
+             AND envelope_id IN (SELECT client_msg_id FROM sent_envelopes
+                                 WHERE from_user_id = ?1)
+             ORDER BY created_at ASC",
+        )?;
+        let x = stmt
+            .query_map(params![user_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    for (envelope_id, by_user_id, kind) in &rows {
+        conn.execute(
+            "DELETE FROM delivery_receipts
+             WHERE envelope_id = ?1 AND user_id = ?2 AND kind = ?3",
+            params![envelope_id, by_user_id, kind],
+        )?;
+    }
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// FCM tokens + (stub) push
+// ---------------------------------------------------------------------------
+
+pub fn set_fcm_token(
+    conn: &Connection,
+    user_id: &str,
+    token: &str,
+) -> Result<(), rusqlite::Error> {
+    let _ = ensure_delivery_tables(conn);
+    conn.execute(
+        "INSERT INTO fcm_tokens (user_id, token, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id) DO UPDATE SET token = ?2, updated_at = ?3",
+        params![user_id, token, chrono::Utc::now().timestamp()],
+    )?;
+    Ok(())
+}
+
+pub fn get_fcm_token(conn: &Connection, user_id: &str) -> Option<String> {
+    let _ = ensure_delivery_tables(conn);
+    conn.query_row(
+        "SELECT token FROM fcm_tokens WHERE user_id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// Outcome of a push attempt. There is deliberately NO `Sent`
+/// variant that fires today — see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FcmOutcome {
+    /// FCM credentials env vars are not set — nothing was sent.
+    NotConfigured,
+    /// Credentials are set but the real FCM v1 send is not
+    /// implemented yet — logged, nothing was sent.
+    NotImplemented,
+    /// No token stored for this user — nothing to send to.
+    NoToken,
+}
+
+/// Honest stub for closed-app push. Callers (ws.rs / a future push
+/// worker) must treat `NotConfigured` / `NotImplemented` / `NoToken`
+/// as "the user was NOT notified" — never as a delivery.
+pub fn try_send_fcm_push(
+    conn: &Connection,
+    to_user_id: &str,
+    title: &str,
+    body: &str,
+) -> FcmOutcome {
+    let _ = ensure_delivery_tables(conn);
+    if get_fcm_token(conn, to_user_id).is_none() {
+        return FcmOutcome::NoToken;
+    }
+    let project = std::env::var("FCM_PROJECT_ID").unwrap_or_default();
+    let creds = std::env::var("FCM_SERVICE_ACCOUNT_JSON").unwrap_or_default();
+    if project.trim().is_empty() || creds.trim().is_empty() {
+        tracing::warn!(
+            "FCM not configured (set FCM_PROJECT_ID + FCM_SERVICE_ACCOUNT_JSON) — push NOT sent"
+        );
+        return FcmOutcome::NotConfigured;
+    }
+    // Credentials exist, but there is no OAuth2 + FCM v1 client in
+    // this binary yet. Log loudly instead of pretending success.
+    tracing::warn!(
+        to_user_id = %to_user_id, title = %title, body_len = body.len(),
+        "FCM credentials are set but the FCM v1 send is NOT implemented — push NOT sent"
+    );
+    FcmOutcome::NotImplemented
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers — wire these in main.rs (coordinator patch):
+//   .route("/users/me/fcm-token", post(delivery::set_fcm_token_handler))
+//   .route("/receipts", post(delivery::receipt_handler))
+//   and add `mod delivery;` next to the other `mod` lines.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct FcmTokenReq {
+    pub fcm_token: String,
+}
+
+/// POST /users/me/fcm-token {"fcm_token": "..."} — store (or
+/// replace) this device's FCM token. Requires a Firebase project +
+/// google-services.json on the client first (see NotificationService
+/// in the Flutter app). Returns {"ok": true}.
+pub async fn set_fcm_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<FcmTokenReq>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let token = req.fcm_token.trim().to_string();
+    if token.is_empty() || token.len() > 4096 {
+        return Err(ApiError::bad_request("fcm_token is required"));
+    }
+    let db = state.db.lock().await;
+    set_fcm_token(&db, &user_id, &token)
+        .map_err(|_| ApiError::internal("could not store fcm token"))?;
+    db::touch_last_active(&db, &user_id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ReceiptReq {
+    /// Client message id (UUID) of the original message.
+    pub id: String,
+    /// "delivered" | "read".
+    pub kind: String,
+    /// Username of the original sender (the receipt goes to them).
+    pub to: String,
+}
+
+/// POST /receipts {"id": "...", "kind": "delivered"|"read", "to":
+/// "<sender username>"} — REST fallback for receipts when the
+/// sender's WebSocket is down (the Flutter app uses this only when
+/// its socket is down; the WS `delivered` / `read` frames are the
+/// primary path). Forwards live when the sender is online, records
+/// it for their next connect when they are not. Returns
+/// {"ok": true, "live": bool}.
+pub async fn receipt_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<ReceiptReq>,
+) -> Result<Json<Value>, ApiError> {
+    let reader_id = require_auth(&state, &headers, &query)?;
+    if req.id.trim().is_empty()
+        || (req.kind != "delivered" && req.kind != "read")
+    {
+        return Err(ApiError::bad_request(
+            "receipt needs an id and kind delivered|read",
+        ));
+    }
+    let (to_user_id, reader_username) = {
+        let db = state.db.lock().await;
+        let to_user_id = db::get_user_by_username(&db, &req.to)?
+            .map(|u| u.id)
+            .ok_or_else(|| ApiError::not_found("no such username"))?;
+        let reader_username = db::get_user_by_id(&db, &reader_id)?
+            .map(|u| u.username)
+            .unwrap_or_default();
+        (to_user_id, reader_username)
+    };
+    {
+        let db = state.db.lock().await;
+        record_receipt(&db, &req.id, &reader_id, &req.kind)
+            .map_err(|_| ApiError::internal("could not record receipt"))?;
+    }
+    let frame = json!({
+        "type": req.kind,
+        "id": req.id,
+        "from": reader_id,
+        "by": reader_username,
+    })
+    .to_string();
+    let live = {
+        let peers = state.peers.lock().await;
+        match peers.get(&to_user_id) {
+            Some(tx) => tx.send(frame).is_ok(),
+            None => false,
+        }
+    };
+    Ok(Json(json!({ "ok": true, "live": live })))
+}
