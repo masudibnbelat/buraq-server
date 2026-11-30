@@ -5,15 +5,19 @@
 //! (those ride the live WebSocket `signal` relay, opaque to the
 //! server, exactly like calls — see ws.rs).
 //!
-//!   POST /share/create   (authed) — host creates a session for ONE
-//!     invited peer. Returns {room_id, password, kind,
+//!   POST /share/create   (authed) — host creates a session. With a
+//!     real `viewer_username` it is for ONE invited peer only;
+//!     with `viewer_username` empty or "*" it is an OPEN LINK
+//!     session — anyone logged in with the link can join (the
+//!     inbox 3-dot menu share). Returns {room_id, password, kind,
 //!     viewer_username, expires_at}. The password is shown to the
 //!     host once, inside the share link; only its Argon2id hash is
 //!     stored. Valid 1 hour.
 //!   POST /share/join     (authed) — viewer proves the password.
 //!     Checks the hash, the expiry, the revoked flag, AND that the
-//!     caller is the invited peer. Returns {room_id, kind,
-//!     host_username, expires_at}.
+//!     caller is the invited peer (or anyone, for open sessions).
+//!     Returns {room_id, kind, host_username, expires_at} — the
+//!     host name is how the viewer's app knows who to signal.
 //!   POST /share/revoke   (authed, host only) — kills the session at
 //!     once, so a saved link dies the moment sharing stops.
 //!
@@ -96,12 +100,22 @@ pub async fn create_share(
         return Err(ApiError::bad_request("kind must be \"screen\" or \"camera\""));
     }
     let viewer_username = req.viewer_username.trim().to_lowercase();
-    auth::validate_username(&viewer_username)?;
+    // Open link session: empty or "*" means anyone with the link
+    // can join — no invited peer to validate. Stored as "*".
+    let open_link = viewer_username.is_empty() || viewer_username == "*";
+    let viewer_username = if open_link {
+        "*".to_string()
+    } else {
+        viewer_username
+    };
     let db = state.db.lock().await;
-    let viewer = db::get_user_by_username(&db, &viewer_username)?
-        .ok_or_else(|| ApiError::not_found("no such username"))?;
-    if viewer.id == host_user_id {
-        return Err(ApiError::bad_request("you cannot share with yourself"));
+    if !open_link {
+        auth::validate_username(&viewer_username)?;
+        let viewer = db::get_user_by_username(&db, &viewer_username)?
+            .ok_or_else(|| ApiError::not_found("no such username"))?;
+        if viewer.id == host_user_id {
+            return Err(ApiError::bad_request("you cannot share with yourself"));
+        }
     }
     let room_id = random_token(ROOM_ID_LEN);
     let password = random_token(PASSWORD_LEN);
@@ -162,7 +176,15 @@ pub async fn join_share(
     let me = db::get_user_by_id(&db, &user_id)?
         .ok_or_else(|| ApiError::unauthorized("unknown user — log in again"))?;
     let now = chrono::Utc::now().timestamp();
-    if revoked != 0 || now >= expires_at || me.username != viewer_username {
+    // Open link session ("*"): any logged-in user may join — except
+    // the host themself, who has nothing to watch. One-peer
+    // sessions still require the invited username.
+    let allowed = if viewer_username == "*" {
+        user_id != host_user_id
+    } else {
+        me.username == viewer_username
+    };
+    if revoked != 0 || now >= expires_at || !allowed {
         return Err(ApiError::not_found("share link is invalid or expired"));
     }
     if !auth::verify_secret(req.password.trim(), &password_hash) {

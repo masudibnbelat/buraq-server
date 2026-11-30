@@ -18,7 +18,8 @@
 //!             read it), created_at. Deleted on delivery / ack.
 //!   media:    id, owner_user_id, kind (image|video), size_bytes,
 //!             created_at, downloaded (0/1). File lives on disk at
-//!             <MEDIA_DIR>/<id>.bin and is deleted after one download.
+//!             <MEDIA_DIR>/<id>.bin and is kept for 7 days, re-downloadable;
+//!             the janitor deletes the row and the file after the TTL.
 //!   recovery_requests: id, user_id, requested_at, status
 //!             (pending|confirmed|applied|cancelled|locked),
 //!             attempts, new_password_hash (Argon2id, only after the
@@ -37,7 +38,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const RECOVERY_DELAY_SECS: i64 = 24 * 60 * 60; // 24 hours
 pub const RECOVERY_MAX_ATTEMPTS: i64 = 5;
 pub const ENVELOPE_TTL_SECS: i64 = 7 * 24 * 60 * 60; // undelivered: 7 days
-pub const MEDIA_TTL_SECS: i64 = 24 * 60 * 60; // un-downloaded media: 24h
+pub const MEDIA_TTL_SECS: i64 = 7 * 24 * 60 * 60; // media kept 7 days (re-downloadable), then deleted by the janitor
 /// 30-day inactivity rule (user decision, 2026-11-29): an account with
 /// no login / WebSocket / media activity for 30 days is deleted by the
 /// hourly janitor, with all its envelopes, media rows and recovery
@@ -468,33 +469,40 @@ pub fn store_envelope(
     Ok(())
 }
 
-/// Fetch all pending envelopes for a user AND delete them (delivery).
-/// The caller forwards them over the WebSocket immediately.
+/// Fetch all pending envelopes for a user. Fetch ONLY — nothing is
+/// deleted here. The caller MUST delete exactly the envelopes it
+/// actually sent (see [`delete_envelopes`]); deleting on fetch lost
+/// every envelope after the first failed send, because the rows
+/// were already gone when delivery broke mid-list.
 pub fn take_pending_envelopes(conn: &Connection, to_user_id: &str) -> Result<Vec<Envelope>, rusqlite::Error> {
     // Scope the prepared statement so its borrow of `conn` ends before
-    // the DELETEs below (rusqlite borrows the connection immutably
-    // while a statement is alive).
-    let rows = {
-        let mut stmt = conn.prepare(
-            "SELECT id, from_user_id, envelope, created_at FROM envelopes
-             WHERE to_user_id = ?1 ORDER BY created_at ASC",
-        )?;
-        let x = stmt
-            .query_map(params![to_user_id], |row| {
-                Ok(Envelope {
-                    id: row.get(0)?,
-                    from_user_id: row.get(1)?,
-                    envelope: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        x
-    };
-    for env in &rows {
-        conn.execute("DELETE FROM envelopes WHERE id = ?1", params![env.id])?;
-    }
+    // the caller deletes rows (rusqlite borrows the connection
+    // immutably while a statement is alive).
+    let mut stmt = conn.prepare(
+        "SELECT id, from_user_id, envelope, created_at FROM envelopes
+         WHERE to_user_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![to_user_id], |row| {
+            Ok(Envelope {
+                id: row.get(0)?,
+                from_user_id: row.get(1)?,
+                envelope: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Delete exactly the given envelope ids — call only for envelopes
+/// whose frame was actually accepted by the socket. Anything not
+/// listed stays stored for the next connect.
+pub fn delete_envelopes(conn: &Connection, ids: &[String]) -> Result<(), rusqlite::Error> {
+    for id in ids {
+        conn.execute("DELETE FROM envelopes WHERE id = ?1", params![id])?;
+    }
+    Ok(())
 }
 
 pub fn delete_envelope(conn: &Connection, id: &str) -> Result<(), rusqlite::Error> {
@@ -519,13 +527,27 @@ pub fn store_media(
     Ok(())
 }
 
+/// Media rows are NOT deleted on download: a file stays on disk and
+/// re-downloadable until the 7-day TTL (MEDIA_TTL_SECS) expires, when
+/// the janitor deletes the row and the file. `downloaded` is only a
+/// marker (1 = downloaded at least once).
 pub fn get_media(conn: &Connection, id: &str) -> Result<Option<(String, String, i64)>, rusqlite::Error> {
     conn.query_row(
-        "SELECT owner_user_id, kind, size_bytes FROM media WHERE id = ?1 AND downloaded = 0",
+        "SELECT owner_user_id, kind, size_bytes FROM media WHERE id = ?1",
         params![id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()
+}
+
+/// Mark a media row as downloaded (at least once). The row and the
+/// file stay in place until the janitor removes them after the TTL.
+pub fn mark_media_downloaded(conn: &Connection, id: &str) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE media SET downloaded = 1 WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
 }
 
 pub fn delete_media(conn: &Connection, id: &str) -> Result<(), rusqlite::Error> {
@@ -625,7 +647,8 @@ pub fn cancel_recovery(conn: &Connection, id: &str) -> Result<(), rusqlite::Erro
 }
 
 /// Hourly janitor: drop envelopes older than 7 days and media rows older
-/// than 24h (their files are removed by the caller in main.rs).
+/// than 7 days (downloaded or not — their files are removed by the
+/// caller in main.rs).
 /// Returns (envelope_ids_deleted, stale_media_ids) so files can be cleaned.
 pub fn cleanup_stale(conn: &Connection) -> Result<(usize, Vec<String>), rusqlite::Error> {
     let now = chrono::Utc::now().timestamp();
@@ -635,7 +658,7 @@ pub fn cleanup_stale(conn: &Connection) -> Result<(usize, Vec<String>), rusqlite
     )?;
     let stale: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT id FROM media WHERE created_at < ?1 AND downloaded = 0",
+            "SELECT id FROM media WHERE created_at < ?1",
         )?;
         let x = stmt
             .query_map(params![now - MEDIA_TTL_SECS], |row| row.get(0))?

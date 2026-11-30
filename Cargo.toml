@@ -1,6 +1,6 @@
 [package]
 name = "signal-axum-server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Signal clone Phase 1 server — Axum relay only. Never stores plaintext messages."
 license = "MIT"
