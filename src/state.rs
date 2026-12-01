@@ -54,7 +54,13 @@ pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub config: Arc<Config>,
     pub limiter: Arc<RateLimiter>,
-    /// Online users: user_id -> channel that feeds their WebSocket.
-    pub peers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    /// Online users: user_id -> (channel that feeds their
+    /// WebSocket, connection id). The connection id is what makes
+    /// unregister safe: an OLD socket closing must not remove the
+    /// entry of a NEW socket for the same user (v1.1.26 — that race
+    /// made the peer look offline, so calls/messages were not
+    /// delivered live). Unregister only removes the entry when
+    /// its connection id still matches this socket.
+    pub peers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
     pub media_dir: PathBuf,
 }

@@ -55,23 +55,6 @@ curl http://localhost:3000/health
 # {"status":"ok","version":"0.1.0","phase":1}
 ```
 
-## Encrypted DB backup (v0.3.0) — Render free wipes the DB on redeploy
-
-`data/signal.db` lives inside the container, so every Render redeploy
-deletes all accounts. The server therefore backs the DB up encrypted
-(AES-256-GCM) to a PRIVATE GitHub repo as `signal.db.enc`, after every
-registration, hourly, and on shutdown, and restores it on boot when
-the local DB is missing or has zero users. Set these env vars
-(full steps in DEPLOY-NOTES.md):
-
-- `GITHUB_BACKUP_TOKEN` — fine-grained PAT, Contents read+write, one private repo only
-- `GITHUB_BACKUP_REPO` — `owner/repo`
-- `BACKUP_KEY` — 64 hex chars (`openssl rand -hex 32`), never change it afterwards
-
-Without them the server logs `DB backup DISABLED` at boot and works
-exactly as before — but the next redeploy will wipe accounts again.
-Media/avatars under `data/media` are NOT backed up.
-
 Release build (what the VPS runs):
 
 ```bash
@@ -226,9 +209,9 @@ curl -s -X POST "$BASE/media/upload?kind=image" \
   --data-binary @photo.enc
 # Last chunk returns: {"media_id":"...","kind":"image","size_bytes":1234,"url":"/media/<id>"}
 
-# Download once (deletes it):
+# Download (re-downloadable for 7 days after upload):
 curl -s "$BASE/media/<media_id>?token=$TOKEN" -o photo.enc
-# Second download -> 404 {"error":"media not found or already downloaded"}
+# After 7 days -> 404 {"error":"media not found or expired"}
 ```
 
 Limits: image 16 MB, video 100 MB (enforced when chunks are
@@ -367,7 +350,7 @@ signal-axum-server/
 │   ├── auth.rs           # username rules, Argon2id, BIP39 phrases, HMAC tokens
 │   ├── handlers.rs       # register/login/directory/recovery/health
 │   ├── ws.rs             # WebSocket relay (online / offline envelopes)
-│   ├── media.rs          # chunked upload, download-once
+│   ├── media.rs          # chunked upload, re-downloadable 7 days
 │   ├── ratelimit.rs      # in-memory fixed-window limiter
 │   └── errors.rs         # JSON ApiError
 ├── .env.example

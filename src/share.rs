@@ -12,8 +12,7 @@
 //!     inbox 3-dot menu share). Returns {room_id, password, kind,
 //!     viewer_username, expires_at}. The password is shown to the
 //!     host once, inside the share link; only its Argon2id hash is
-//!     stored. NO time expiry (v1.1.14): the link works until the
-//!     host stops sharing (revoke), however long that is.
+//!     stored. Valid 1 hour.
 //!   POST /share/join     (authed) — viewer proves the password.
 //!     Checks the hash, the expiry, the revoked flag, AND that the
 //!     caller is the invited peer (or anyone, for open sessions).
@@ -45,12 +44,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, time::Duration};
 
-/// No time expiry (v1.1.14): a share link must work until the host
-/// stops sharing — there is no time limit any more.
-/// "never" — the session still dies the moment the host stops
-/// (revoke deletes the row) and the janitor still cleans up rows
-/// whose host account is gone.
-pub const SHARE_TTL_SECS: i64 = 10 * 365 * 24 * 60 * 60; // 10 years
+pub const SHARE_TTL_SECS: i64 = 60 * 60; // 1 hour
 const ROOM_ID_LEN: usize = 12;
 const PASSWORD_LEN: usize = 8;
 
