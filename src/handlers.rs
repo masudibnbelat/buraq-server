@@ -442,6 +442,11 @@ pub async fn upload_avatar(
     let db = state.db.lock().await;
     db::set_avatar_path(&db, &user_id, &rel_path)?;
     db::touch_last_active(&db, &user_id)?;
+    // AVATAR BACKUP (v0.4.0): a new photo exists now — back the DB
+    // AND the avatars up at once (fire-and-forget; the db lock
+    // guard drops when this function returns, so the backup runs
+    // after the path is committed).
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok(Json(json!({ "has_avatar": true })))
 }
 
@@ -449,22 +454,32 @@ pub async fn get_avatar(
     State(state): State<AppState>,
     Path(username): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (rel_path, content_type) = {
+    let (user_id, rel_path, content_type) = {
         let db = state.db.lock().await;
         let user = db::get_user_by_username(&db, &username)?
             .ok_or_else(|| ApiError::not_found("no such username"))?;
         let rel = user
             .avatar_path
+            .clone()
             .ok_or_else(|| ApiError::not_found("no avatar"))?;
         let ct = if rel.ends_with(".png") {
             "image/png"
         } else {
             "image/jpeg"
         };
-        (rel, ct)
+        (user.id, rel, ct)
     };
-    let bytes = std::fs::read(state.media_dir.join(&rel_path))
-        .map_err(|_| ApiError::not_found("no avatar"))?;
+    let bytes = match std::fs::read(state.media_dir.join(&rel_path)) {
+        Ok(b) => b,
+        Err(_) => {
+            // The file is gone (a Render restart wiped it) but the
+            // DB still claims an avatar — clear the stale flag so
+            // has_avatar stops lying, then 404 honestly (v0.4.0).
+            let db = state.db.lock().await;
+            let _ = db::clear_avatar_path(&db, &user_id);
+            return Err(ApiError::not_found("no avatar"));
+        }
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)

@@ -28,9 +28,14 @@
 //!                         public — it holds the whole user database
 //!                         (password hashes + envelopes), encrypted.
 //!
-//! NOT backed up: media files and avatars under `data/media` — they
-//! are still ephemeral on Render free. Only the SQLite DB is backed
-//! up (accounts, groups, pending envelopes, receipts, share sessions).
+//! NOT backed up: other media files under `data/media` — they are
+//! still ephemeral on Render free. Only the SQLite DB is backed up
+//! (accounts, groups, pending envelopes, receipts, share sessions)
+//! — plus the AVATARS (v0.4.0): the avatars dir is packed into a
+//! second encrypted file, `avatars.enc`, in the same repo, with the
+//! same key — no new env vars. Render restarts used to wipe every
+//! photo while the DB still claimed has_avatar=true, so nobody
+//! could see any profile picture.
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -46,6 +51,10 @@ use crate::state::{AppState, Config};
 
 /// Name of the encrypted backup file inside the backup repo.
 const BACKUP_PATH: &str = "signal.db.enc";
+
+/// Name of the encrypted AVATAR backup file (v0.4.0): the packed
+/// avatars dir, same key, same repo — no new env vars.
+const AVATARS_PATH: &str = "avatars.enc";
 
 /// GitHub API base for the Contents endpoint.
 const GITHUB_API: &str = "https://api.github.com";
@@ -147,8 +156,8 @@ fn decrypt(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "backup decryption failed — wrong BACKUP_KEY?".to_string())
 }
 
-fn contents_url(repo: &str) -> String {
-    format!("{GITHUB_API}/repos/{repo}/contents/{BACKUP_PATH}")
+fn contents_url(repo: &str, path: &str) -> String {
+    format!("{GITHUB_API}/repos/{repo}/contents/{path}")
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -159,13 +168,14 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("could not build HTTP client: {e}"))
 }
 
-/// GET the backup file from GitHub. Ok(None) = no backup exists yet
+/// GET a backup file from GitHub. Ok(None) = no backup exists yet
 /// (404). Returns (sha, encrypted bytes) when it exists.
 async fn download_backup(
     cfg: &BackupConfig,
+    path: &str,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
     let res = client()?
-        .get(contents_url(&cfg.repo))
+        .get(contents_url(&cfg.repo, path))
         .header("Authorization", format!("Bearer {}", cfg.token))
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -197,22 +207,23 @@ async fn download_backup(
     Ok(Some((sha, bytes)))
 }
 
-/// PUT the encrypted backup to GitHub (create, or update when a sha
+/// PUT an encrypted backup to GitHub (create, or update when a sha
 /// is known). The base64 content must have no newlines.
 async fn upload_backup(
     cfg: &BackupConfig,
+    path: &str,
     encrypted: &[u8],
     sha: Option<&str>,
 ) -> Result<(), String> {
     let mut body = json!({
-        "message": format!("Buraq DB backup {}", chrono::Utc::now().to_rfc3339()),
+        "message": format!("Buraq backup {} {}", path, chrono::Utc::now().to_rfc3339()),
         "content": STANDARD.encode(encrypted),
     });
     if let Some(sha) = sha {
         body["sha"] = json!(sha);
     }
     let res = client()?
-        .put(contents_url(&cfg.repo))
+        .put(contents_url(&cfg.repo, path))
         .header("Authorization", format!("Bearer {}", cfg.token))
         .header("Accept", "application/vnd.github+json")
         .json(&body)
@@ -243,6 +254,103 @@ fn count_users_in_file(path: &str) -> Option<i64> {
         .ok()
 }
 
+/// Tiny archive for the avatars dir — a flat dir of small files, so
+/// no tar crate is needed: [u32 name_len][name bytes][u64 data_len]
+/// [data bytes] per file, in filename order. Names are file names
+/// only (no directories), so unpacking can never escape the dir.
+fn pack_avatars(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_file() {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        let Ok(data) = std::fs::read(dir.join(&name)) else {
+            continue;
+        };
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+/// Write the archived avatars back, but ONLY files that do not
+/// already exist locally — a restore must never overwrite a newer
+/// photo. Returns how many files were restored. Never panics; a
+/// corrupt archive restores nothing past the bad entry.
+fn unpack_avatars(blob: &[u8], dir: &Path) -> usize {
+    let _ = std::fs::create_dir_all(dir);
+    let mut restored = 0;
+    let mut i = 0;
+    while i + 4 <= blob.len() {
+        let name_len =
+            u32::from_be_bytes([blob[i], blob[i + 1], blob[i + 2], blob[i + 3]])
+                as usize;
+        i += 4;
+        if i + name_len + 8 > blob.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&blob[i..i + name_len]).into_owned();
+        i += name_len;
+        let data_len =
+            u64::from_be_bytes(blob[i..i + 8].try_into().unwrap()) as usize;
+        i += 8;
+        if i + data_len > blob.len() {
+            break;
+        }
+        let data = &blob[i..i + data_len];
+        i += data_len;
+        // File names only — reject anything with a path separator.
+        if name.contains('/') || name.contains('\\') || name.is_empty() {
+            continue;
+        }
+        let path = dir.join(&name);
+        if !path.exists() && std::fs::write(&path, data).is_ok() {
+            restored += 1;
+        }
+    }
+    restored
+}
+
+/// Restore avatar files from the `avatars.enc` backup: download,
+/// decrypt, write only the files missing locally. Never overwrites.
+/// Never panics — on any failure it logs and moves on.
+async fn maybe_restore_avatars(config: &Config, cfg: &BackupConfig) {
+    let downloaded = match download_backup(cfg, AVATARS_PATH).await {
+        Ok(Some((_, bytes))) => bytes,
+        Ok(None) => return, // No avatar backup yet — nothing to do.
+        Err(e) => {
+            tracing::error!(error = %e, "Avatar backup restore failed — avatars stay as they are.");
+            return;
+        }
+    };
+    let plain = match decrypt(&cfg.key, &downloaded) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "Avatar backup restore failed — avatars stay as they are.");
+            return;
+        }
+    };
+    let dir = config.media_dir.join("avatars");
+    let restored = unpack_avatars(&plain, &dir);
+    if restored > 0 {
+        tracing::info!(files = restored, "Avatars restored from GitHub backup.");
+    }
+}
+
 /// Restore on boot, BEFORE init_db. If the local DB is missing or
 /// has zero users AND a backup exists in GitHub, download, decrypt
 /// and write it to `config.database_path`. If the local DB already
@@ -253,6 +361,12 @@ pub async fn maybe_restore(config: &Config, cfg: &Option<BackupConfig>) {
     let Some(cfg) = cfg else {
         return;
     };
+    // AVATARS (v0.4.0): restore any avatar files missing locally —
+    // never overwrites a file that already exists. This runs even
+    // when the DB already has users (the DB restore below may be
+    // skipped), because avatar files are wiped by restarts
+    // independently of the DB.
+    maybe_restore_avatars(config, cfg).await;
     match count_users_in_file(&config.database_path) {
         Some(n) if n > 0 => {
             tracing::info!(
@@ -268,7 +382,7 @@ pub async fn maybe_restore(config: &Config, cfg: &Option<BackupConfig>) {
             tracing::warn!("Local database missing or unreadable — attempting restore from GitHub backup.");
         }
     }
-    let downloaded = match download_backup(&cfg).await {
+    let downloaded = match download_backup(&cfg, BACKUP_PATH).await {
         Ok(Some((_, bytes))) => bytes,
         Ok(None) => {
             tracing::warn!("No GitHub backup found — starting with an empty database.");
@@ -329,7 +443,7 @@ pub async fn backup_now(state: AppState) {
     };
     let encrypted = encrypt(&cfg.key, &db_bytes);
     // Fetch the current sha so the PUT updates instead of 409-ing.
-    let sha = match download_backup(&cfg).await {
+    let sha = match download_backup(&cfg, BACKUP_PATH).await {
         Ok(Some((sha, _))) => Some(sha),
         Ok(None) => None,
         Err(e) => {
@@ -337,12 +451,36 @@ pub async fn backup_now(state: AppState) {
             return;
         }
     };
-    match upload_backup(&cfg, &encrypted, sha.as_deref()).await {
+    match upload_backup(&cfg, BACKUP_PATH, &encrypted, sha.as_deref()).await {
         Ok(()) => {
             tracing::info!(bytes = db_bytes.len(), "Database backed up to GitHub.");
         }
         Err(e) => {
             tracing::error!(error = %e, "DB backup failed.");
+        }
+    }
+    // AVATARS (v0.4.0): same encrypted GitHub backup, second file
+    // `avatars.enc`. Skip when there are no avatar files at all.
+    // A failure only logs — the DB backup above already succeeded.
+    let packed = pack_avatars(&state.config.media_dir.join("avatars"));
+    if packed.is_empty() {
+        return;
+    }
+    let encrypted = encrypt(&cfg.key, &packed);
+    let sha = match download_backup(&cfg, AVATARS_PATH).await {
+        Ok(Some((sha, _))) => Some(sha),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(error = %e, "Avatar backup failed — could not read the current backup.");
+            return;
+        }
+    };
+    match upload_backup(&cfg, AVATARS_PATH, &encrypted, sha.as_deref()).await {
+        Ok(()) => {
+            tracing::info!(bytes = packed.len(), "Avatars backed up to GitHub.");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Avatar backup failed.");
         }
     }
 }
@@ -354,7 +492,7 @@ pub fn log_boot_status(cfg: &Option<BackupConfig>) {
         Some(cfg) => {
             tracing::info!(
                 repo = %cfg.repo,
-                "DB backup ENABLED — encrypted backups go to private repo."
+                "DB + avatar backup ENABLED — encrypted backups go to private repo."
             );
         }
         None => {
