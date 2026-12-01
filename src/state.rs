@@ -62,9 +62,42 @@ pub struct AppState {
     /// delivered live). Unregister only removes the entry when
     /// its connection id still matches this socket.
     pub peers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
+    /// Last-seen heartbeat per user (v0.6.0 presence): user_id ->
+    /// Instant of the last frame received on their socket (any frame,
+    /// pings included). A peer with no frame for ~60s is treated as
+    /// offline for delivery even though its channel may still sit in
+    /// `peers` — mobile NATs silently drop idle sockets, and the
+    /// channel accepts frames into the void. Set on connect, updated
+    /// on every received frame, cleared on unregister (only when this
+    /// socket still owned the peers entry) and when a delivery-time
+    /// check finds the peer stale.
+    pub last_ping: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     pub media_dir: PathBuf,
     /// FCM HTTP v1 client (v0.3.0): one reqwest client + an in-memory
     /// OAuth2 access-token cache. Never holds the DB lock — see
     /// delivery::try_send_fcm_push.
     pub fcm: Arc<FcmClient>,
+    /// Pending call offers for offline callees (v0.6.0 push-to-ring):
+    /// callee user id -> the waiting offer. In-memory only — a
+    /// restart drops them, and the caller's 30s timer bounds the
+    /// wait. On connect the stored offer is forwarded as a live
+    /// signal frame; on expiry (or cancel/hangup) it becomes a
+    /// missed call instead of vanishing silently.
+    pub pending_calls: Arc<Mutex<HashMap<String, PendingCall>>>,
+}
+
+/// A call offer waiting for an offline callee (v0.6.0 push-to-ring).
+/// The offer is held for at most 30s while FCM wakes the callee's
+/// app; the callee picks it up on connect as a live signal frame.
+#[derive(Clone)]
+pub struct PendingCall {
+    pub from_user_id: String,
+    pub from_username: String,
+    pub is_video: bool,
+    /// The original signal payload JSON (SDP offer + kind).
+    pub offer_payload: serde_json::Value,
+    pub created_at: std::time::Instant,
+    /// UUID v4 — the app matches the FCM `call` push to the offer
+    /// it picks up on connect.
+    pub call_id: String,
 }

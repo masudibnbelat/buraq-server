@@ -28,11 +28,11 @@
 //! `FcmOutcome::NotConfigured` and nothing is sent. A push that
 //! comes back UNREGISTERED (HTTP 404/410) means the device token is
 //! dead — the stored token row is deleted so it stops failing
-//! forever. HONEST LIMIT: the push is delivered; a live call still
-//! cannot ring on a fully-closed phone (the WebRTC offer needs a
-//! live socket) — the missed-call push is the closed-app call
-//! behaviour, and the missed-call envelope is still stored for the
-//! next connect.
+//! forever. v0.6.0 push-to-ring: a call offer to an offline peer is
+//! held as a pending call and woken with a `call` push, so the
+//! closed phone rings and picks the offer up on connect (see
+//! ws.rs) — the missed-call push is only the fallback when the
+//! call expires or is cancelled before the callee connects.
 
 use crate::{
     db,

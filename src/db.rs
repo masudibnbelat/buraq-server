@@ -524,6 +524,21 @@ pub fn delete_envelope(conn: &Connection, id: &str) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
+/// True when an envelope with this id is still stored (not yet
+/// acked / deleted). Used by the v0.6.0 delayed unacked push: a
+/// live send whose envelope is still stored 20s later was never
+/// acked, so the recipient's socket must be dead.
+pub fn envelope_exists(conn: &Connection, id: &str) -> bool {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM envelopes WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    n > 0
+}
+
 // ---- Media ---------------------------------------------------------------
 
 pub fn store_media(

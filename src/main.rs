@@ -73,8 +73,10 @@ async fn main() {
         config: config.clone(),
         limiter: Arc::new(ratelimit::RateLimiter::new()),
         peers: Arc::new(Mutex::new(HashMap::new())),
+        last_ping: Arc::new(Mutex::new(HashMap::new())),
         media_dir: config.media_dir.clone(),
         fcm: Arc::new(fcm::FcmClient::new()),
+        pending_calls: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older

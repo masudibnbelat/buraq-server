@@ -2,14 +2,21 @@
 //!
 //! The server is a postman, never a reader:
 //! * Client sends `{"type":"send","to":"<username>","envelope":"<base64>","id":"<client-msg-id>"}`.
-//!   `envelope` is the sender's E2EE ciphertext. The server forwards it
-//!   verbatim if the recipient is online, otherwise stores it in SQLite
+//!   `envelope` is the sender's E2EE ciphertext. The server
+//!   forwards it verbatim if the recipient is online, otherwise stores it in SQLite
 //!   and deletes it once its frame was accepted by the recipient's
 //!   socket. It is NEVER logged and NEVER decrypted.
 //!   `id` is the client's UUID `client_msg_id` (v1.0.0): the server
 //!   records it in `sent_envelopes` (delivery.rs) and answers `sent`
 //!   WITHOUT re-forwarding when the same id arrives again — a retry
 //!   after a crash or a reconnect can never duplicate the message.
+//!   v0.6.0 store-first: EVERY send is stored before the live
+//!   attempt, because a dead socket can still sit in the peers map
+//!   and swallow a live frame — the stored copy is the only thing
+//!   that survives that. A live send that is still unacked after
+//!   ~20s gets an FCM push (the recipient's socket must be dead);
+//!   an ack deletes the stored copy, so an acked message is never
+//!   pushed twice.
 //! * Client sends `{"type":"ack","id":"<envelope-id>"}` after receiving
 //!   an envelope — the stored copy (if any) is deleted.
 //! * Client sends `{"type":"delivered","id":"...","to":"<sender username>"}`
@@ -20,9 +27,17 @@
 //! * `{"type":"typing","to":"<username>"}` and
 //!   `{"type":"signal","to":"<username>","payload":{...}}` (call
 //!   setup SDP/ICE for Phase 3) are forwarded live-only, never stored
-//!   — EXCEPT a call `offer` to an offline peer, which is stored as
-//!   a `missed-call` envelope (v1.1.14) so the peer sees it on their
-//!   next connect instead of the call vanishing silently.
+//!   — EXCEPT a call `offer` to an offline peer, which is held as a
+//!   pending call (v0.6.0 push-to-ring, max 30s) and the callee is
+//!   woken with a real FCM `call` push, so the closed phone rings
+//!   instead of only getting a missed call. The caller is answered
+//!   `signal_ringing` and keeps waiting (its 30s timer bounds the
+//!   wait). A pending call that expires, or is cancelled / hung up
+//!   before the callee connects, becomes a `missed-call` envelope
+//!   (the v1.1.14 shape) + missed-call push; a `decline` from the
+//!   callee just drops it (the callee's app records its own
+//!   missed-call row). Other signal kinds to an offline peer store
+//!   nothing.
 //!   Signal frames also carry `from_username` (v1.1.14): `from` is
 //!   the sender's user id (a UUID), which the client cannot answer
 //!   to — the username is what the client routes the answer to.
@@ -35,17 +50,40 @@
 //!   client heartbeat that keeps the socket (and Render's proxy)
 //!   from silently dropping an idle connection.
 //!
+//! Presence (v0.6.0 follow-up): the server records the last-seen
+//! time of EVERY frame from each peer (pings included — the client
+//! pings every 25s). A peer with no frame for ~60s is treated as
+//! OFFLINE for delivery even if its channel still sits in the peers
+//! map: mobile NATs drop idle sockets without a close frame, so
+//! `tx.send()` "succeeds" into the void and the call/message never
+//! arrives — exactly what happened with both apps open in the inbox.
+//! A stale peer found at delivery time has its peers entry removed
+//! (same conn_id just looked up, so a fresh reconnect is never
+//! clobbered) and the sender takes the offline path: stored envelope
+//! + immediate FCM for messages, pending call + `call` FCM +
+//! `signal_ringing` for offers. The 20s delayed unacked FCM stays
+//! as a backstop for the live path.
+//!
 //! Frames the server sends:
 //!   {"type":"message","from":"<user-id>","envelope":"...","id":"..."}
 //!   {"type":"sent"|"queued","id":"..."}   — ack for a send
 //!   {"type":"delivered"|"read","id":"...","from":"<reader user-id>","by":"<reader username>"}
 //!   {"type":"typing","from":"<user-id>"}
 //!   {"type":"signal","from":"<user-id>","from_username":"<username>","payload":{...}}
+//!   {"type":"signal_ringing","to":"<username>"} — v0.6.0: an offer
+//!   to an offline peer is held as a pending call and the callee is
+//!   woken by FCM, so the caller keeps waiting instead of being
+//!   told at once that the peer is offline.
 //!   {"type":"recovery_warning","message":"..."} — sent on connect when
 //!   a recovery is pending on this account (old-device warning).
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use crate::{db, delivery, errors::ApiError, state::AppState};
+use crate::{
+    db,
+    delivery,
+    errors::ApiError,
+    state::{AppState, PendingCall},
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -83,6 +121,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         let mut peers = state.peers.lock().await;
         peers.insert(user_id.clone(), (tx, conn_id.clone()));
     }
+    // Connecting proves liveness — record it so the presence check
+    // does not treat a just-connected peer as stale before its
+    // first 25s ping arrives.
+    mark_alive(&state, &user_id).await;
     // Connecting is activity — it resets the 30-day inactivity clock.
     {
         let db = state.db.lock().await;
@@ -129,6 +171,46 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
             total = pending.len(),
             "delivered stored envelopes (unsent ones stay stored)"
         );
+    }
+
+    // v0.6.0 push-to-ring: a call offer that arrived while this user
+    // was offline waits in the pending-call store (max 30s). A fresh
+    // one is forwarded as a live offer frame — same shape as a live
+    // offer — so the phone can ring; an expired one becomes a
+    // missed call instead of vanishing silently.
+    let pending_call = {
+        let mut pending_calls = state.pending_calls.lock().await;
+        pending_calls.remove(&user_id)
+    };
+    if let Some(pc) = pending_call {
+        if pc.created_at.elapsed() < std::time::Duration::from_secs(30) {
+            let frame = json!({
+                "type": "signal",
+                "from": pc.from_user_id,
+                "from_username": pc.from_username,
+                "payload": pc.offer_payload,
+            })
+            .to_string();
+            if sender.send(Message::Text(frame)).await.is_err() {
+                // Socket died mid-delivery — put the call back so
+                // the next connect (or the expiry path) still sees
+                // it instead of the call vanishing silently.
+                let mut pending_calls = state.pending_calls.lock().await;
+                pending_calls.insert(user_id.clone(), pc);
+            } else {
+                tracing::info!(user_id = %user_id, call_id = %pc.call_id, "forwarded pending call offer on connect");
+            }
+        } else {
+            store_missed_call(
+                &state,
+                &user_id,
+                &pc.from_user_id,
+                &pc.from_username,
+                pc.is_video,
+            )
+            .await;
+            tracing::info!(user_id = %user_id, "pending call expired — stored as missed call");
+        }
     }
 
     // Deliver any delivered/read receipts that arrived while this
@@ -231,12 +313,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
             .unwrap_or(false);
         if stale {
             peers.remove(&user_id);
+            // This socket owned the entry, so its heartbeat goes
+            // too — a newer socket for the same user keeps its own.
+            let mut last_ping = state.last_ping.lock().await;
+            last_ping.remove(&user_id);
         }
     }
     tracing::info!(user_id = %user_id, "websocket disconnected");
 }
 
 async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Result<(), ApiError> {
+    // Any frame from this socket proves it is alive — mobile NATs
+    // silently drop idle sockets, so receipt (not just pings) is
+    // what keeps a peer deliverable. A peer actively messaging is
+    // obviously alive even between its 25s pings.
+    mark_alive(state, from_user_id).await;
     let value: Value =
         serde_json::from_str(text).map_err(|_| ApiError::bad_request("frame is not valid JSON"))?;
     let msg_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -287,7 +378,14 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     reply(state, from_user_id, &json!({"type": "sent", "id": envelope_id})).await;
                     return Ok(());
                 }
-                delivery::record_sent(&db, &envelope_id, &to_user_id, from_user_id)?;
+                // v0.6.0 store-first: EVERY send is stored before the
+                // live attempt. A dead socket can still sit in the
+                // peers map — its channel accepts the frame and the
+                // send task drops it when the socket write fails —
+                // so "live succeeded" never proves delivery. The
+                // stored copy survives that, is delivered on the
+                // recipient's next connect, and is deleted on ack.
+                delivery::store_envelope_dedup(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
             }
             let frame = json!({
                 "type": "message",
@@ -296,23 +394,71 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                 "id": envelope_id,
             })
             .to_string();
-            let online = {
-                let peers = state.peers.lock().await;
-                match peers.get(&to_user_id) {
-                    Some((tx, _)) => tx.send(frame).is_ok(),
-                    None => false,
-                }
-            };
+            // Presence-gated live attempt: a peer with no frame for
+            // ~60s is treated as offline (its stale peers entry is
+            // removed inside) so the sender takes the offline path
+            // below — stored envelope + immediate FCM — instead of
+            // the frame vanishing into a dead socket.
+            let online = send_to_live_peer(state, &to_user_id, frame).await;
             if online {
                 reply(state, from_user_id, &json!({"type": "sent", "id": envelope_id})).await;
+                // v0.6.0 delayed unacked push: if the envelope is
+                // still stored ~20s later the recipient never acked
+                // — the socket that accepted the frame must be dead
+                // — so push now. An ack in time deletes the stored
+                // copy and no push is sent (no double notification).
+                // The task owns its own clones; the DB guard is
+                // never held across the FCM await.
+                let push_state = state.clone();
+                let push_envelope_id = envelope_id.clone();
+                let push_to_user_id = to_user_id.clone();
+                let push_from_user_id = from_user_id.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    let still_stored = {
+                        let db = push_state.db.lock().await;
+                        db::envelope_exists(&db, &push_envelope_id)
+                    };
+                    if !still_stored {
+                        return;
+                    }
+                    let (from_username, fcm_token) = {
+                        let db = push_state.db.lock().await;
+                        let from_username = db::get_user_by_id(&db, &push_from_user_id)
+                            .ok()
+                            .flatten()
+                            .map(|u| u.username)
+                            .unwrap_or_default();
+                        let fcm_token = delivery::get_fcm_token(&db, &push_to_user_id);
+                        (from_username, fcm_token)
+                    };
+                    let data = vec![
+                        ("type".to_string(), "message".to_string()),
+                        (
+                            "chat_id".to_string(),
+                            format!("live-{from_username}"),
+                        ),
+                        ("from".to_string(), from_username.clone()),
+                        ("preview".to_string(), "New message".to_string()),
+                    ];
+                    delivery::try_send_fcm_push(
+                        &push_state,
+                        fcm_token,
+                        &push_to_user_id,
+                        "Buraq",
+                        "New message",
+                        &data,
+                    )
+                    .await;
+                });
             } else {
-                // Store the envelope, and fetch the sender username
-                // + the recipient's FCM token inside the lock — then
-                // DROP the guard before the network call. The DB
-                // MutexGuard must never be held across an FCM await.
+                // Fetch the sender username + the recipient's FCM
+                // token inside the lock — then DROP the guard
+                // before the network call. The DB MutexGuard must
+                // never be held across an FCM await. The envelope
+                // is already stored (store-first above).
                 let (from_username, fcm_token) = {
                     let db = state.db.lock().await;
-                    delivery::store_envelope_dedup(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
                     let from_username = db::get_user_by_id(&db, from_user_id)
                         .ok()
                         .flatten()
@@ -397,9 +543,10 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
         "typing" | "signal" => {
             // Live relay: `signal` carries Phase 3 call-setup
             // (SDP/ICE) — opaque to the server, like envelopes.
-            // EXCEPTION: a call `offer` to an offline peer is stored
-            // as a `missed-call` envelope below, so it is delivered
-            // on their next connect instead of vanishing silently.
+            // EXCEPTION: a call `offer` to an offline peer is held
+            // as a pending call (v0.6.0 push-to-ring) and the callee
+            // is woken with a real FCM `call` push, so the closed
+            // phone rings instead of only getting a missed call.
             let to_username = value
                 .get("to")
                 .and_then(|v| v.as_str())
@@ -422,112 +569,169 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     .map(|u| u.username)
                     .unwrap_or_default()
             };
+            let signal_kind = value
+                .get("payload")
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| k.as_str())
+                .unwrap_or("");
+            let is_video = value
+                .get("payload")
+                .and_then(|p| p.get("isVideo"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if msg_type == "signal" {
+                // v0.6.0: `cancel` / `hangup` from the CALLER to a
+                // peer with a matching pending call from that caller
+                // converts it to a missed call (the callee never got
+                // the offer live). The frame is NOT forwarded — the
+                // pending call means the peer is offline, and the
+                // missed-call envelope + push is the delivery.
+                if signal_kind == "cancel" || signal_kind == "hangup" {
+                    let pending = {
+                        let mut pending_calls = state.pending_calls.lock().await;
+                        match pending_calls.get(&to_user_id) {
+                            Some(pc) if pc.from_user_id == from_user_id => {
+                                pending_calls.remove(&to_user_id)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(pc) = pending {
+                        store_missed_call(
+                            state,
+                            &to_user_id,
+                            from_user_id,
+                            &pc.from_username,
+                            pc.is_video,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+                // `decline` comes from the CALLEE: the pending call
+                // is keyed by callee (= this sender). Delete it ONLY
+                // — the callee's app records its own missed-call
+                // row. The frame still forwards live below so the
+                // caller stops ringing.
+                if signal_kind == "decline" {
+                    let mut pending_calls = state.pending_calls.lock().await;
+                    if let Some(pc) = pending_calls.get(from_user_id) {
+                        if pc.from_user_id == to_user_id {
+                            pending_calls.remove(from_user_id);
+                        }
+                    }
+                }
+            }
             let mut frame = json!({ "type": msg_type, "from": from_user_id, "from_username": from_username });
             if msg_type == "signal" {
                 if let Some(payload) = value.get("payload") {
                     frame["payload"] = payload.clone();
                 }
             }
-            let live = {
-                let peers = state.peers.lock().await;
-                match peers.get(&to_user_id) {
-                    Some((tx, _)) => tx.send(frame.to_string()).is_ok(),
-                    None => false,
+            // Presence-gated live attempt (same stale-peer rule as
+            // "send"): a dead socket must NOT swallow an offer — a
+            // stale callee takes the pending-call + FCM path below.
+            let live = send_to_live_peer(state, &to_user_id, frame.to_string()).await;
+            if msg_type == "signal" && live && signal_kind == "offer" {
+                // The live offer supersedes any stored pending call
+                // for this callee from this caller (connect race: the
+                // peer connected after the offer was stored but
+                // before the connect handler took it) — drop it so
+                // the callee is never offered the same call twice.
+                let mut pending_calls = state.pending_calls.lock().await;
+                if let Some(pc) = pending_calls.get(&to_user_id) {
+                    if pc.from_user_id == from_user_id {
+                        pending_calls.remove(&to_user_id);
+                    }
                 }
-            };
-            if msg_type == "signal" && !live {
-                let signal_kind = value
-                    .get("payload")
-                    .and_then(|p| p.get("kind"))
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("");
-                if signal_kind == "offer" {
-                    // Missed call: store an envelope the peer picks up
-                    // on their next connect. The caller username comes
-                    // from the DB (never trust client 'from'), and the
-                    // envelope shape is the contract with the v1.1.7
-                    // app: base64(json {"from", "kind": "missed-call",
-                    // "text", "is_video"}). Other signal kinds
-                    // (ICE/answer/hangup/decline/share-*) store nothing.
-                    let is_video = value
-                        .get("payload")
-                        .and_then(|p| p.get("isVideo"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let caller_username = {
-                        let db = state.db.lock().await;
-                        db::get_user_by_id(&db, from_user_id)?
-                            .map(|u| u.username)
-                            .unwrap_or_default()
-                    };
-                    let inner = json!({
-                        "from": caller_username,
-                        "kind": "missed-call",
-                        "text": if is_video { "Missed video call" } else { "Missed voice call" },
-                        "is_video": is_video,
-                    });
-                    let envelope = STANDARD.encode(inner.to_string());
-                    let missed_id = uuid::Uuid::new_v4().to_string();
-                    // Store the envelope and fetch the FCM token
-                    // inside the lock, then DROP the guard before the
-                    // network call — the DB MutexGuard must never be
-                    // held across an FCM await.
-                    let fcm_token = {
-                        let db = state.db.lock().await;
-                        delivery::store_envelope_dedup(
-                            &db, &missed_id, &to_user_id, from_user_id, &envelope,
-                        )?;
-                        delivery::get_fcm_token(&db, &to_user_id)
-                    };
-                    // OFFLINE-SIGNAL REPLY (v0.4.2): the caller is
-                    // waiting on an answer that will never come —
-                    // tell it at once that the peer is offline, so
-                    // the call screen can stop ringing and show
-                    // "offline" instead of hanging. Best-effort via
-                    // reply(): the sender is connected by definition
-                    // (it just sent this frame). The missed-call
-                    // envelope above is unchanged.
-                    reply(
-                        state,
-                        from_user_id,
-                        &json!({"type": "signal_offline", "to": to_username}),
-                    )
-                    .await;
-                    // Closed-app push (v0.3.0): real FCM HTTP v1
-                    // send. `caller_username` is the same username
-                    // as `from_username` above (both looked up from
-                    // the DB, never trusted from the client).
-                    // HONEST LIMIT: this push tells the user they
-                    // missed a call — it cannot ring a live call on
-                    // a fully-closed phone.
-                    let data = vec![
-                        ("type".to_string(), "missed_call".to_string()),
-                        ("from".to_string(), caller_username.clone()),
-                        ("is_video".to_string(), is_video.to_string()),
-                        (
-                            "chat_id".to_string(),
-                            format!("live-{caller_username}"),
-                        ),
-                    ];
-                    delivery::try_send_fcm_push(
-                        state,
-                        fcm_token,
-                        &to_user_id,
-                        "Buraq",
-                        if is_video {
-                            "Missed video call"
-                        } else {
-                            "Missed voice call"
+            }
+            if msg_type == "signal" && !live && signal_kind == "offer" {
+                // v0.6.0 push-to-ring: hold the offer for at most
+                // 30s and wake the callee with a real FCM `call`
+                // push, so the closed phone rings. Do NOT store a
+                // missed-call envelope at offer time — that happens
+                // only if the call expires / is cancelled / hung up.
+                let call_id = uuid::Uuid::new_v4().to_string();
+                // Replace any existing pending call for this callee;
+                // a DIFFERENT caller's call is converted to a missed
+                // call first so it is not silently lost.
+                let replaced = {
+                    let mut pending_calls = state.pending_calls.lock().await;
+                    let old = pending_calls.insert(
+                        to_user_id.clone(),
+                        PendingCall {
+                            from_user_id: from_user_id.to_string(),
+                            from_username: from_username.clone(),
+                            is_video,
+                            offer_payload: value
+                                .get("payload")
+                                .cloned()
+                                .unwrap_or(json!({})),
+                            created_at: std::time::Instant::now(),
+                            call_id: call_id.clone(),
                         },
-                        &data,
+                    );
+                    match old {
+                        Some(pc) if pc.from_user_id != from_user_id => Some(pc),
+                        _ => None,
+                    }
+                };
+                if let Some(pc) = replaced {
+                    store_missed_call(
+                        state,
+                        &to_user_id,
+                        &pc.from_user_id,
+                        &pc.from_username,
+                        pc.is_video,
                     )
                     .await;
-                    tracing::info!(
-                        to_user_id = %to_user_id,
-                        is_video,
-                        "stored missed-call envelope for offline peer"
-                    );
                 }
+                // Fetch the FCM token inside the lock, then DROP the
+                // guard before the network call — the DB MutexGuard
+                // must never be held across an FCM await.
+                let fcm_token = {
+                    let db = state.db.lock().await;
+                    delivery::get_fcm_token(&db, &to_user_id)
+                };
+                let data = vec![
+                    ("type".to_string(), "call".to_string()),
+                    ("from".to_string(), from_username.clone()),
+                    ("is_video".to_string(), is_video.to_string()),
+                    ("call_id".to_string(), call_id.clone()),
+                    (
+                        "chat_id".to_string(),
+                        format!("live-{from_username}"),
+                    ),
+                ];
+                delivery::try_send_fcm_push(
+                    state,
+                    fcm_token,
+                    &to_user_id,
+                    if is_video {
+                        "Incoming video call"
+                    } else {
+                        "Incoming voice call"
+                    },
+                    &format!("{from_username} is calling…"),
+                    &data,
+                )
+                .await;
+                // The caller keeps waiting (its 30s timer bounds the
+                // wait) — the callee's app wakes on the push and
+                // connects to pick the offer up. `signal_offline`
+                // (v0.4.2) is gone: it ended the call at once.
+                reply(
+                    state,
+                    from_user_id,
+                    &json!({"type": "signal_ringing", "to": to_username}),
+                )
+                .await;
+                tracing::info!(
+                    to_user_id = %to_user_id,
+                    is_video,
+                    call_id = %call_id,
+                    "stored pending call for offline peer (push-to-ring)"
+                );
             }
         }
         _ => {
@@ -540,6 +744,116 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
         }
     }
     Ok(())
+}
+
+/// Store a missed-call envelope + missed-call FCM push for a call
+/// that never reached the callee (v0.6.0 push-to-ring). Shared by
+/// the cancel/hangup path, the connect-expiry path and the
+/// pending-call replace path, so a missed call is never silently
+/// lost. The envelope shape is the contract with the v1.1.7 app:
+/// base64(json {"from", "kind": "missed-call", "text", "is_video"}).
+/// The caller username comes from the DB (never trust client
+/// 'from'). The DB guard is dropped before the FCM await.
+async fn store_missed_call(
+    state: &AppState,
+    to_user_id: &str,
+    from_user_id: &str,
+    caller_username: &str,
+    is_video: bool,
+) {
+    let inner = json!({
+        "from": caller_username,
+        "kind": "missed-call",
+        "text": if is_video { "Missed video call" } else { "Missed voice call" },
+        "is_video": is_video,
+    });
+    let envelope = STANDARD.encode(inner.to_string());
+    let missed_id = uuid::Uuid::new_v4().to_string();
+    // Store the envelope and fetch the FCM token inside the lock,
+    // then DROP the guard before the network call — the DB
+    // MutexGuard must never be held across an FCM await.
+    let fcm_token = {
+        let db = state.db.lock().await;
+        let _ = delivery::store_envelope_dedup(
+            &db, &missed_id, to_user_id, from_user_id, &envelope,
+        );
+        delivery::get_fcm_token(&db, to_user_id)
+    };
+    let data = vec![
+        ("type".to_string(), "missed_call".to_string()),
+        ("from".to_string(), caller_username.to_string()),
+        ("is_video".to_string(), is_video.to_string()),
+        (
+            "chat_id".to_string(),
+            format!("live-{caller_username}"),
+        ),
+    ];
+    delivery::try_send_fcm_push(
+        state,
+        fcm_token,
+        to_user_id,
+        "Buraq",
+        if is_video {
+            "Missed video call"
+        } else {
+            "Missed voice call"
+        },
+        &data,
+    )
+    .await;
+}
+
+/// A peer is treated as offline for delivery when no frame has been
+/// received from it for this long. The client pings every 25s, so
+/// 60s allows two missed beats plus margin before the server stops
+/// trusting the socket. (The client itself force-reconnects after
+/// 60s of silence, so the two sides agree on the threshold.)
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Record that this user is alive right now (any received frame
+/// proves the socket is live — pings included).
+async fn mark_alive(state: &AppState, user_id: &str) {
+    let mut last_ping = state.last_ping.lock().await;
+    last_ping.insert(user_id.to_string(), std::time::Instant::now());
+}
+
+/// Try a live delivery to one peer. Returns true only when the frame
+/// was accepted by a socket that has been heard from recently. A
+/// peer whose last frame is older than STALE_AFTER is treated as
+/// offline: its peers entry is removed and false is returned so the
+/// caller takes the offline path (stored envelope + immediate FCM
+/// for messages, pending call + call FCM for offers).
+///
+/// Staleness is checked while the peers lock is held, so a
+/// reconnect cannot register a fresh socket between the check and
+/// the removal — the entry removed is the one just looked up, and
+/// its heartbeat is cleared with it.
+async fn send_to_live_peer(state: &AppState, to_user_id: &str, frame: String) -> bool {
+    let mut peers = state.peers.lock().await;
+    let (tx, conn_id) = match peers.get(to_user_id) {
+        Some((tx, conn_id)) => (tx.clone(), conn_id.clone()),
+        None => return false,
+    };
+    let stale = {
+        let last_ping = state.last_ping.lock().await;
+        match last_ping.get(to_user_id) {
+            Some(t) => t.elapsed() > STALE_AFTER,
+            // No heartbeat ever recorded — never trust the entry.
+            None => true,
+        }
+    };
+    if stale {
+        peers.remove(to_user_id);
+        let mut last_ping = state.last_ping.lock().await;
+        last_ping.remove(to_user_id);
+        tracing::info!(
+            user_id = %to_user_id,
+            conn_id = %conn_id,
+            "removing stale peer (no frame for 60s) — treating as offline"
+        );
+        return false;
+    }
+    tx.send(frame).is_ok()
 }
 
 /// Send a small server frame back to one connected user (best effort).
