@@ -6,7 +6,7 @@
 //!    Firebase console > Project settings > Service accounts — it is
 //!    a secret, it never goes in the repo or in chat).
 //! 2. Build a short-lived JWT (RS256, signed with the account's PEM
-//!    private key via `ring`) and exchange it at Google's OAuth2
+//!    private key via the `rsa` crate) and exchange it at Google's OAuth2
 //!    token endpoint for an access token (cached in memory until
 //!    ~1 minute before expiry).
 //! 3. POST the message to
@@ -28,7 +28,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use ring::{rand::SystemRandom, rsa::KeyPair, signature::RSA_PKCS1_SHA256};
+use rsa::pkcs8::DecodePrivateKey;
+use rsa::sha2::Sha256;
+use rsa::PrivateKey;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -67,7 +69,7 @@ pub fn load_service_account() -> Result<ServiceAccount, String> {
     // PASTE-PROOF (v0.6.1): the key arrives broken in predictable
     // ways depending on how it was pasted into Render — literal
     // `\n` (backslash-n) instead of real newlines, or stray `\r`.
-    // Without this, ring sees one giant line and the PEM parse
+    // Without this, the PEM parser sees one giant line and the PEM parse
     // fails with the generic "invalid service-account private
     // key". Accept every form: turn literal escapes into real
     // newlines first. A correct key is untouched (base64 has no
@@ -272,7 +274,8 @@ struct TokenResponse {
 /// header `{"alg":"RS256","typ":"JWT"}`, claims `iss` (service
 /// account email), `scope` (firebase.messaging), `aud` (token uri),
 /// `iat`/`exp` (now / now+3600). Signed RS256 with the PEM private
-/// key (converted PEM -> DER, then `ring`).
+/// key (converted PEM -> DER, then the `rsa` crate — v0.6.2: `ring`
+/// rejected this exact key even though openssl accepts it).
 fn build_jwt(creds: &ServiceAccount) -> Result<String, String> {
     let now = chrono::Utc::now().timestamp();
     let header = serde_json::json!({"alg": "RS256", "typ": "JWT"});
@@ -294,27 +297,22 @@ fn build_jwt(creds: &ServiceAccount) -> Result<String, String> {
             creds.private_key.contains("BEGIN PRIVATE KEY")
         )
     })?;
-    let key_pair = KeyPair::from_der(&der).map_err(|_| {
+    let private_key = PrivateKey::from_pkcs8_der(&der).map_err(|e| {
         // Lengths only, never key material. der_len tells the
         // next failure apart at a glance: a truncated key decodes
         // to a short DER, a wrong key type to a plausible one.
+        // The rsa error kind is included (it never contains key
+        // material) so a future rejection says why.
         format!(
-            "invalid service-account private key (der_len={} key_len={} has_begin={})",
+            "invalid service-account private key (der_len={} key_len={} has_begin={} rsa_err={e})",
             der.len(),
             creds.private_key.len(),
             creds.private_key.contains("BEGIN PRIVATE KEY")
         )
     })?;
-    let rng = SystemRandom::new();
-    let mut signature = vec![0u8; key_pair.public().modulus_len()];
-    key_pair
-        .sign(
-            &RSA_PKCS1_SHA256,
-            &rng,
-            signing_input.as_bytes(),
-            &mut signature,
-        )
-        .map_err(|_| "failed to sign service-account JWT".to_string())?;
+    let signature = private_key
+        .pkcs1v15_sign::<Sha256>(signing_input.as_bytes())
+        .map_err(|e| format!("failed to sign service-account JWT: {e}"))?;
     Ok(format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature)
