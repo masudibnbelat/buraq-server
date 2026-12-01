@@ -391,6 +391,20 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                         from_user_id,
                         &envelope,
                     );
+                    // OFFLINE-SIGNAL REPLY (v0.4.2): the caller is
+                    // waiting on an answer that will never come —
+                    // tell it at once that the peer is offline, so
+                    // the call screen can stop ringing and show
+                    // "offline" instead of hanging. Best-effort via
+                    // reply(): the sender is connected by definition
+                    // (it just sent this frame). The missed-call
+                    // envelope above is unchanged.
+                    reply(
+                        state,
+                        from_user_id,
+                        &json!({"type": "signal_offline", "to": to_username}),
+                    )
+                    .await;
                 }
             }
         }

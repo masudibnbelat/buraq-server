@@ -160,7 +160,10 @@ async fn main() {
         .route("/users/:username/avatar", get(handlers::get_avatar))
         .route("/users/me/display-name", post(handlers::set_display_name))
         .route("/users/me/username", post(handlers::set_username))
-        .route("/users/me/avatar", post(handlers::upload_avatar))
+        .route(
+            "/users/me/avatar",
+            post(handlers::upload_avatar).delete(handlers::delete_avatar),
+        )
         .route("/groups", post(handlers::create_group))
         .route("/groups/mine", get(handlers::list_my_groups))
         .route("/groups/:id/messages", post(handlers::send_group_message))

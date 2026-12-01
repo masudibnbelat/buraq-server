@@ -9,6 +9,7 @@
 //!           POST /recovery/start   POST /recovery/confirm
 //! Authed (Bearer token, or ?token= for downloads): POST /recovery/cancel
 //!           POST /users/me/display-name   POST /users/me/avatar
+//!           DELETE /users/me/avatar
 //!           POST /groups   GET /groups/mine
 //!           POST /groups/:id/messages
 //!
@@ -469,6 +470,40 @@ pub async fn upload_avatar(
     // after the path is committed).
     tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok(Json(json!({ "has_avatar": true })))
+}
+
+/// Delete my profile photo (v0.4.2): clears avatar_path in the DB
+/// AND deletes the avatar file from disk, so no orphan file is
+/// left behind and has_avatar stops claiming a photo. Same
+/// false-success guard as upload_avatar (v0.4.1): 401 "unknown
+/// user" when the user row is gone. Deleting when there is no
+/// avatar is still 200 {"has_avatar": false} — idempotent, so the
+/// client can call it without checking first.
+pub async fn delete_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let rel_path = {
+        let db = state.db.lock().await;
+        let user = db::get_user_by_id(&db, &user_id)?
+            .ok_or_else(|| ApiError::unauthorized("unknown user — log in again"))?;
+        user.avatar_path
+    };
+    if let Some(rel) = rel_path {
+        // File already gone (e.g. a Render restart wiped it)? The
+        // DB flag is what matters — a missing file is not an error.
+        let _ = std::fs::remove_file(state.media_dir.join(&rel));
+        let db = state.db.lock().await;
+        db::clear_avatar_path(&db, &user_id)?;
+        db::touch_last_active(&db, &user_id)?;
+        // AVATAR BACKUP (v0.4.0): the DB changed — back it up at
+        // once (fire-and-forget, like upload_avatar) so the backup
+        // never resurrects the deleted photo.
+        tokio::spawn(crate::backup::backup_now(state.clone()));
+    }
+    Ok(Json(json!({ "has_avatar": false })))
 }
 
 pub async fn get_avatar(
