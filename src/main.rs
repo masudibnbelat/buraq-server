@@ -59,6 +59,8 @@ async fn main() {
     // exactly once at boot (not once per function that checks it).
     let backup_cfg = backup::BackupConfig::from_env();
     backup::log_boot_status(&backup_cfg);
+    // FCM (v0.6.1): say at boot whether pushes can actually send.
+    fcm::log_boot_status();
     backup::maybe_restore(&config, &backup_cfg).await;
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
     stories::ensure_story_tables(&conn).expect("failed to create story tables");

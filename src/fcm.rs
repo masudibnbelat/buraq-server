@@ -62,8 +62,42 @@ pub fn load_service_account() -> Result<ServiceAccount, String> {
     if raw.is_empty() {
         return Err("FCM_SERVICE_ACCOUNT_JSON is empty".to_string());
     }
-    serde_json::from_str(raw)
-        .map_err(|e| format!("FCM_SERVICE_ACCOUNT_JSON is not valid JSON: {e}"))
+    let mut creds: ServiceAccount = serde_json::from_str(raw)
+        .map_err(|e| format!("FCM_SERVICE_ACCOUNT_JSON is not valid JSON: {e}"))?;
+    // PASTE-PROOF (v0.6.1): the key arrives broken in predictable
+    // ways depending on how it was pasted into Render — literal
+    // `\n` (backslash-n) instead of real newlines, or stray `\r`.
+    // Without this, ring sees one giant line and the PEM parse
+    // fails with the generic "invalid service-account private
+    // key". Accept every form: turn literal escapes into real
+    // newlines first. A correct key is untouched (base64 has no
+    // backslashes), so this is a no-op when nothing is broken.
+    creds.private_key = creds
+        .private_key
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace('\r', "");
+    Ok(creds)
+}
+
+/// Startup check (v0.6.1): log whether FCM can actually sign, so a
+/// bad key is visible in the boot log instead of only when the first
+/// push fails. Logs lengths only, never key material.
+pub fn log_boot_status() {
+    match load_service_account() {
+        Ok(creds) => match build_jwt(&creds) {
+            Ok(_) => tracing::info!(
+                project = %project_id(&creds),
+                "FCM ready — service-account key parses, pushes will send"
+            ),
+            Err(e) => tracing::warn!(
+                "FCM key present but unusable at boot: {e} — pushes will fail until FCM_SERVICE_ACCOUNT_JSON is fixed"
+            ),
+        },
+        Err(e) => tracing::warn!(
+            "FCM not configured at boot: {e} — pushes will fail until FCM_SERVICE_ACCOUNT_JSON is set"
+        ),
+    }
 }
 
 /// Project id for the FCM send URL: `FCM_PROJECT_ID` wins, else the
@@ -252,9 +286,25 @@ fn build_jwt(creds: &ServiceAccount) -> Result<String, String> {
     let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string());
     let claims_b64 = URL_SAFE_NO_PAD.encode(claims.to_string());
     let signing_input = format!("{header_b64}.{claims_b64}");
-    let der = pem_to_der(&creds.private_key)?;
-    let key_pair =
-        KeyPair::from_der(&der).map_err(|_| "invalid service-account private key".to_string())?;
+    let der = pem_to_der(&creds.private_key).map_err(|e| {
+        // Lengths only, never key material.
+        format!(
+            "{e} (key_len={} has_begin={})",
+            creds.private_key.len(),
+            creds.private_key.contains("BEGIN PRIVATE KEY")
+        )
+    })?;
+    let key_pair = KeyPair::from_der(&der).map_err(|_| {
+        // Lengths only, never key material. der_len tells the
+        // next failure apart at a glance: a truncated key decodes
+        // to a short DER, a wrong key type to a plausible one.
+        format!(
+            "invalid service-account private key (der_len={} key_len={} has_begin={})",
+            der.len(),
+            creds.private_key.len(),
+            creds.private_key.contains("BEGIN PRIVATE KEY")
+        )
+    })?;
     let rng = SystemRandom::new();
     let mut signature = vec![0u8; key_pair.public().modulus_len()];
     key_pair
