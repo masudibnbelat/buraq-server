@@ -160,51 +160,41 @@ pub fn record_receipt(
 }
 
 /// Receipts waiting for a user (they were offline when the receipt
-/// arrived). Fetch ONLY — nothing is deleted here. The caller MUST
-/// delete exactly the receipts it actually sent (see
-/// [`delete_pending_receipts`]); deleting on fetch lost every receipt
-/// after the first failed send.
+/// arrived), deleted on pickup — same take-and-delete pattern as
+/// envelopes in db.rs.
 pub fn take_pending_receipts(
     conn: &Connection,
     user_id: &str,
 ) -> Result<Vec<(String, String, String)>, rusqlite::Error> {
     // (envelope_id, by_user_id, kind)
     let _ = ensure_delivery_tables(conn);
-    let mut stmt = conn.prepare(
-        "SELECT envelope_id, user_id, kind FROM delivery_receipts
-         WHERE user_id != ?1
-         AND envelope_id IN (SELECT client_msg_id FROM sent_envelopes
-                             WHERE from_user_id = ?1)
-         ORDER BY created_at ASC",
-    )?;
-    let rows = stmt
-        .query_map(params![user_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// Delete exactly the given pending receipts — call only for receipts
-/// whose frame was actually accepted by the socket. Anything not
-/// listed stays stored for the next connect.
-pub fn delete_pending_receipts(
-    conn: &Connection,
-    receipts: &[(String, String, String)],
-) -> Result<(), rusqlite::Error> {
-    let _ = ensure_delivery_tables(conn);
-    for (envelope_id, by_user_id, kind) in receipts {
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT envelope_id, user_id, kind FROM delivery_receipts
+             WHERE user_id != ?1
+             AND envelope_id IN (SELECT client_msg_id FROM sent_envelopes
+                                 WHERE from_user_id = ?1)
+             ORDER BY created_at ASC",
+        )?;
+        let x = stmt
+            .query_map(params![user_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    for (envelope_id, by_user_id, kind) in &rows {
         conn.execute(
             "DELETE FROM delivery_receipts
              WHERE envelope_id = ?1 AND user_id = ?2 AND kind = ?3",
             params![envelope_id, by_user_id, kind],
         )?;
     }
-    Ok(())
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------

@@ -209,9 +209,9 @@ curl -s -X POST "$BASE/media/upload?kind=image" \
   --data-binary @photo.enc
 # Last chunk returns: {"media_id":"...","kind":"image","size_bytes":1234,"url":"/media/<id>"}
 
-# Download (re-downloadable for 7 days after upload):
+# Download once (deletes it):
 curl -s "$BASE/media/<media_id>?token=$TOKEN" -o photo.enc
-# After 7 days -> 404 {"error":"media not found or expired"}
+# Second download -> 404 {"error":"media not found or already downloaded"}
 ```
 
 Limits: image 16 MB, video 100 MB (enforced when chunks are
@@ -350,7 +350,7 @@ signal-axum-server/
 │   ├── auth.rs           # username rules, Argon2id, BIP39 phrases, HMAC tokens
 │   ├── handlers.rs       # register/login/directory/recovery/health
 │   ├── ws.rs             # WebSocket relay (online / offline envelopes)
-│   ├── media.rs          # chunked upload, re-downloadable 7 days
+│   ├── media.rs          # chunked upload, download-once
 │   ├── ratelimit.rs      # in-memory fixed-window limiter
 │   └── errors.rs         # JSON ApiError
 ├── .env.example

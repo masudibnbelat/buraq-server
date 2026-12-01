@@ -25,10 +25,10 @@
 //! Media: a photo/video story references a chunked upload made first
 //! via POST /media/upload (kind image|video). Creating the story
 //! CLAIMS that upload — the bytes move to
-//! `<MEDIA_DIR>/stories/<story_id>.bin` and the media row is deleted —
-//! so the story owns the bytes for its whole 24h life instead of
-//! sharing them with the chat copy (which the janitor deletes 7 days
-//! after upload). Story media is served by GET /stories/:id/media
+//! `<MEDIA_DIR>/stories/<story_id>.bin` and the download-once media
+//! row is deleted — because GET /media/:id deletes its file after ONE
+//! download, which would break a story every allowed viewer must be
+//! able to watch. Story media is served by GET /stories/:id/media
 //! and is deleted only when the story expires or is deleted.
 
 use crate::{
@@ -321,7 +321,7 @@ pub async fn create_story(
     };
 
     // Claim the uploaded media: move its bytes under the story id and
-    // delete the media row, so every allowed viewer can watch.
+    // delete the download-once row, so every allowed viewer can watch.
     if let Some(media_id) = &req.media_id {
         let (owner, media_kind, _size) = {
             let db = state.db.lock().await;

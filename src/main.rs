@@ -5,7 +5,7 @@
 //!   * public-key directory (exact-username lookup)
 //!   * WebSocket relay of opaque E2EE envelopes (online = instant,
 //!     offline = stored encrypted envelope, deleted on delivery)
-//!   * chunked upload / re-downloadable (7 days) encrypted media blobs
+//!   * chunked upload / download-once of encrypted media blobs
 //!   * recovery that DOB can only *identify* — the 12-word phrase is
 //!     the only proof, and a new password takes effect 24h after it
 //!     is confirmed.
@@ -66,7 +66,7 @@ async fn main() {
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older
-    // than 7 days (files included), AND delete accounts inactive for
+    // than 24h (files included), AND delete accounts inactive for
     // 30+ days with all their envelopes / media / recovery requests
     // (30-day inactivity rule — see db::delete_inactive_users).
     // Runs in the background, never blocks requests.

@@ -1,4 +1,4 @@
-//! Media relay — chunked upload of ENCRYPTED blobs, re-downloadable.
+//! Media relay — chunked upload of ENCRYPTED blobs only, download-once.
 //!
 //! The client compresses + encrypts on the phone first (plan page 5),
 //! then uploads in chunks so a big video never sits whole in RAM:
@@ -13,14 +13,9 @@
 //!                 "url":"/media/<id>"}
 //!
 //!   GET /media/<id>?token=<token>  (or Authorization header)
-//!   -> raw bytes. Downloading does NOT delete anything: the file
-//!      stays on disk, re-downloadable, until the hourly janitor
-//!      deletes it 7 days after upload (MEDIA_TTL_SECS in db.rs).
-//!      v0.2.0 changed this from download-once — the old behaviour
-//!      404'd the receiver whenever they were not connected at send
-//!      time, or the app retried a failed download. Limits (plan
-//!      page 5): image 16 MB, video 100 MB — enforced when the
-//!      chunks are assembled.
+//!   -> raw bytes, then the file AND its row are deleted. A second
+//!      download returns 404. Limits (plan page 5): image 16 MB,
+//!      video 100 MB — enforced when the chunks are assembled.
 
 use crate::{errors::ApiError, handlers::require_auth, state::AppState};
 use axum::{
@@ -144,20 +139,18 @@ pub async fn download(
         let db = state.db.lock().await;
         match crate::db::get_media(&db, &media_id)? {
             Some((_owner, kind, size)) => (kind, size),
-            None => return Err(ApiError::not_found("media not found or expired")),
+            None => return Err(ApiError::not_found("media not found or already downloaded")),
         }
     };
     let path = state.media_dir.join(format!("{media_id}.bin"));
     let bytes = std::fs::read(&path).map_err(|_| ApiError::not_found("media file is gone"))?;
-    // Re-downloadable: only mark it downloaded. The row and the file
-    // stay until the janitor deletes them 7 days after upload — the
-    // receiver can retry a failed download, and can still fetch it
-    // when they were offline at send time.
+    // Download-once: delete the row and the file right after reading.
     {
         let db = state.db.lock().await;
-        crate::db::mark_media_downloaded(&db, &media_id)?;
+        crate::db::delete_media(&db, &media_id)?;
     }
-    tracing::info!(media_id = %media_id, kind = %kind, size = size, "media downloaded (kept for 7 days)");
+    let _ = std::fs::remove_file(&path);
+    tracing::info!(media_id = %media_id, kind = %kind, size = size, "media downloaded once and deleted");
     let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
