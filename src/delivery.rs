@@ -297,6 +297,12 @@ pub async fn set_fcm_token_handler(
         return Err(ApiError::bad_request("fcm_token is required"));
     }
     let db = state.db.lock().await;
+    // FALSE-SUCCESS FIX (v0.4.1): same as upload_avatar — a valid
+    // token with no user row (wiped DB) must 401, not store a token
+    // for a ghost user and return {"ok": true}.
+    if db::get_user_by_id(&db, &user_id)?.is_none() {
+        return Err(ApiError::unauthorized("unknown user — log in again"));
+    }
     set_fcm_token(&db, &user_id, &token)
         .map_err(|_| ApiError::internal("could not store fcm token"))?;
     db::touch_last_active(&db, &user_id)?;

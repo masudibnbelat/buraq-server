@@ -350,6 +350,13 @@ pub async fn set_display_name(
         ));
     }
     let db = state.db.lock().await;
+    // FALSE-SUCCESS FIX (v0.4.1): require_auth only verifies the
+    // token signature — a wiped DB leaves a valid token with no user
+    // row, and the UPDATE below would silently affect 0 rows while
+    // this returned 200. Same check as set_username.
+    if db::get_user_by_id(&db, &user_id)?.is_none() {
+        return Err(ApiError::unauthorized("unknown user — log in again"));
+    }
     db::set_display_name(&db, &user_id, Some(&name))?;
     db::touch_last_active(&db, &user_id)?;
     Ok(Json(json!({ "display_name": name })))
@@ -401,6 +408,20 @@ pub async fn upload_avatar(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = require_auth(&state, &headers, &query)?;
+    // FALSE-SUCCESS FIX (v0.4.1): require_auth only verifies the
+    // token signature — if the DB was wiped (Render redeploy) the
+    // user row is gone but the token still verifies, and the UPDATEs
+    // below would silently affect 0 rows while this returned 200
+    // {"has_avatar": true} (the app then said "Profile photo
+    // updated." for a photo nobody could ever see). Check the row
+    // exists first, like set_username already does — before writing
+    // any file, so no orphan avatar is left on disk either.
+    {
+        let db = state.db.lock().await;
+        if db::get_user_by_id(&db, &user_id)?.is_none() {
+            return Err(ApiError::unauthorized("unknown user — log in again"));
+        }
+    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
