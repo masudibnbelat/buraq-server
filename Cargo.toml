@@ -1,6 +1,6 @@
 [package]
 name = "signal-axum-server"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Signal clone Phase 1 server — Axum relay only. Never stores plaintext messages."
 license = "MIT"
@@ -27,6 +27,10 @@ rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock"] }
 futures-util = "0.3"
+# Encrypted DB backup to a private GitHub repo (v0.3.0): AES-256-GCM
+# for the backup file, reqwest (rustls) for the GitHub Contents API.
+aes-gcm = "0.10"
+reqwest = { version = "0.12", features = ["rustls-tls", "json"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"

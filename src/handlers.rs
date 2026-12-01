@@ -169,6 +169,11 @@ pub async fn register(
     db::create_user(&db, &user)?;
     let (token, expires_at) = auth::issue_token(&state.config.token_secret, &user.id);
     tracing::info!(username = %user.username, "registered new user");
+    // DB BACKUP (v0.3.0): a new account exists now — back the DB up
+    // at once (fire-and-forget; never blocks or fails the response).
+    // The db lock guard drops when this function returns, so the
+    // backup's checkpoint runs after the insert is committed.
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok((
         StatusCode::CREATED,
         Json(RegisterRes {

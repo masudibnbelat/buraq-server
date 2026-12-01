@@ -55,6 +55,23 @@ curl http://localhost:3000/health
 # {"status":"ok","version":"0.1.0","phase":1}
 ```
 
+## Encrypted DB backup (v0.3.0) — Render free wipes the DB on redeploy
+
+`data/signal.db` lives inside the container, so every Render redeploy
+deletes all accounts. The server therefore backs the DB up encrypted
+(AES-256-GCM) to a PRIVATE GitHub repo as `signal.db.enc`, after every
+registration, hourly, and on shutdown, and restores it on boot when
+the local DB is missing or has zero users. Set these env vars
+(full steps in DEPLOY-NOTES.md):
+
+- `GITHUB_BACKUP_TOKEN` — fine-grained PAT, Contents read+write, one private repo only
+- `GITHUB_BACKUP_REPO` — `owner/repo`
+- `BACKUP_KEY` — 64 hex chars (`openssl rand -hex 32`), never change it afterwards
+
+Without them the server logs `DB backup DISABLED` at boot and works
+exactly as before — but the next redeploy will wipe accounts again.
+Media/avatars under `data/media` are NOT backed up.
+
 Release build (what the VPS runs):
 
 ```bash
