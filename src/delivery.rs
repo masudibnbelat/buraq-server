@@ -18,16 +18,21 @@
 //! * `fcm_tokens` — one FCM device token per user (latest wins).
 //!   Used ONLY by [`try_send_fcm_push`].
 //!
-//! FCM — HONEST STUB: [`try_send_fcm_push`] does NOT send anything.
-//! Real FCM HTTP v1 delivery needs a Google service-account OAuth2
-//! token + an HTTP client, which this server does not vendor. It
-//! returns `FcmOutcome::NotConfigured` unless BOTH env vars are set
-//! (`FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_JSON`), and even then
-//! it only logs that a push *would* be sent — the actual send is
-//! still TODO and must be implemented (or the Render deploy must
-//! gain a push worker) before anyone claims closed-app push works.
-//! Until then: a message/call to a fully-closed app is delivered
-//! the next time the app opens. Nothing here fakes a delivery.
+//! FCM — REAL SEND (v0.3.0, see [`crate::fcm`] + [`try_send_fcm_push`]):
+//! a message/call to an offline peer is pushed through FCM HTTP v1
+//! (service-account OAuth2, `android.priority: HIGH`) when the env
+//! vars are set. Env vars: `FCM_PROJECT_ID` (optional — falls back
+//! to the `project_id` inside the service-account JSON) and
+//! `FCM_SERVICE_ACCOUNT_JSON` (the whole service-account JSON as one
+//! env var; secret, never committed). Without them the outcome is
+//! `FcmOutcome::NotConfigured` and nothing is sent. A push that
+//! comes back UNREGISTERED (HTTP 404/410) means the device token is
+//! dead — the stored token row is deleted so it stops failing
+//! forever. HONEST LIMIT: the push is delivered; a live call still
+//! cannot ring on a fully-closed phone (the WebRTC offer needs a
+//! live socket) — the missed-call push is the closed-app call
+//! behaviour, and the missed-call envelope is still stored for the
+//! next connect.
 
 use crate::{
     db,
@@ -236,47 +241,89 @@ pub fn get_fcm_token(conn: &Connection, user_id: &str) -> Option<String> {
     .ok()
 }
 
-/// Outcome of a push attempt. There is deliberately NO `Sent`
-/// variant that fires today — see the module docs.
+pub fn delete_fcm_token(conn: &Connection, user_id: &str) -> Result<(), rusqlite::Error> {
+    let _ = ensure_delivery_tables(conn);
+    conn.execute(
+        "DELETE FROM fcm_tokens WHERE user_id = ?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+/// Outcome of a push attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FcmOutcome {
     /// FCM credentials env vars are not set — nothing was sent.
     NotConfigured,
-    /// Credentials are set but the real FCM v1 send is not
-    /// implemented yet — logged, nothing was sent.
-    NotImplemented,
     /// No token stored for this user — nothing to send to.
     NoToken,
+    /// FCM accepted the message (HTTP 2xx).
+    Sent,
+    /// The send failed (no access token, network error, FCM 4xx/5xx,
+    /// or the token was dead and has just been deleted).
+    Failed,
 }
 
-/// Honest stub for closed-app push. Callers (ws.rs / a future push
-/// worker) must treat `NotConfigured` / `NotImplemented` / `NoToken`
-/// as "the user was NOT notified" — never as a delivery.
-pub fn try_send_fcm_push(
-    conn: &Connection,
+/// Send a real FCM HTTP v1 push (v0.3.0).
+///
+/// `token` is the recipient's device token, fetched by the caller
+/// with [`get_fcm_token`] BEFORE this call — it is deliberately NOT
+/// taken as a `&Connection` here: the caller must drop the DB
+/// `MutexGuard` before awaiting this function, because the DB lock
+/// must never be held across a network call. Callers (ws.rs) fetch
+/// the token inside the lock block, drop the guard, then await this.
+///
+/// On `InvalidToken` (UNREGISTERED / 404 / 410) the stored token
+/// row is deleted here, so a dead token stops failing forever.
+/// Callers must treat `NotConfigured` / `NoToken` / `Failed` as
+/// "the user was NOT notified" — never as a delivery.
+pub async fn try_send_fcm_push(
+    state: &AppState,
+    token: Option<String>,
     to_user_id: &str,
     title: &str,
     body: &str,
+    data: &[(String, String)],
 ) -> FcmOutcome {
-    let _ = ensure_delivery_tables(conn);
-    if get_fcm_token(conn, to_user_id).is_none() {
-        return FcmOutcome::NoToken;
-    }
-    let project = std::env::var("FCM_PROJECT_ID").unwrap_or_default();
-    let creds = std::env::var("FCM_SERVICE_ACCOUNT_JSON").unwrap_or_default();
-    if project.trim().is_empty() || creds.trim().is_empty() {
-        tracing::warn!(
-            "FCM not configured (set FCM_PROJECT_ID + FCM_SERVICE_ACCOUNT_JSON) — push NOT sent"
-        );
+    let token = match token {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => return FcmOutcome::NoToken,
+    };
+    let creds = match crate::fcm::load_service_account() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                "FCM not configured ({e}) — push NOT sent (set FCM_SERVICE_ACCOUNT_JSON)"
+            );
+            return FcmOutcome::NotConfigured;
+        }
+    };
+    let project = crate::fcm::project_id(&creds);
+    if project.trim().is_empty() {
+        tracing::warn!("FCM project id is empty — push NOT sent");
         return FcmOutcome::NotConfigured;
     }
-    // Credentials exist, but there is no OAuth2 + FCM v1 client in
-    // this binary yet. Log loudly instead of pretending success.
-    tracing::warn!(
-        to_user_id = %to_user_id, title = %title, body_len = body.len(),
-        "FCM credentials are set but the FCM v1 send is NOT implemented — push NOT sent"
-    );
-    FcmOutcome::NotImplemented
+    match state
+        .fcm
+        .send_message(&project, &creds, &token, title, body, data)
+        .await
+    {
+        crate::fcm::FcmSend::Sent => {
+            tracing::info!(to_user_id = %to_user_id, title = %title, "FCM push sent");
+            FcmOutcome::Sent
+        }
+        crate::fcm::FcmSend::InvalidToken => {
+            tracing::warn!(
+                to_user_id = %to_user_id,
+                "FCM token is dead (UNREGISTERED) — deleting stored token"
+            );
+            // Brief re-lock AFTER the network call, only to delete.
+            let db = state.db.lock().await;
+            let _ = delete_fcm_token(&db, to_user_id);
+            FcmOutcome::Failed
+        }
+        crate::fcm::FcmSend::Failed => FcmOutcome::Failed,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,41 @@
+# Buraq server — systemd unit for the Oracle Always Free VPS.
+# Install:
+#   sudo cp systemd/buraq-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now buraq-server
+#   sudo systemctl status buraq-server
+#   sudo journalctl -u buraq-server -f
+#
+# The binary is expected at /opt/buraq-server/buraq-server
+# (see README.md "Deploy" — build on the VPS or copy the release binary).
+# It runs as its own user, listens on 127.0.0.1:3000, and Caddy (or
+# nginx) in front of it terminates TLS on port 443.
+
+[Unit]
+Description=Buraq server (Axum relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=buraq
+Group=buraq
+WorkingDirectory=/opt/buraq-server
+# TOKEN_SECRET must be set here (or in /opt/buraq-server/.env).
+# Generate one with: openssl rand -hex 32
+Environment=PORT=3000
+Environment=DATABASE_PATH=/opt/buraq-server/data/buraq.db
+Environment=MEDIA_DIR=/opt/buraq-server/data/media
+Environment=TOKEN_SECRET=CHANGE_ME_GENERATE_WITH_openssl_rand_-hex_32
+Environment=RUST_LOG=info
+ExecStart=/opt/buraq-server/buraq-server
+Restart=on-failure
+RestartSec=5
+# Hardening: the server only needs its own directory + network.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/buraq-server/data
+
+[Install]
+WantedBy=multi-user.target

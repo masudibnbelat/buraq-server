@@ -1,0 +1,288 @@
+//! FCM HTTP v1 push (v0.3.0) — the REAL send.
+//!
+//! Flow for one push:
+//! 1. Load the Google service-account JSON from the
+//!    `FCM_SERVICE_ACCOUNT_JSON` env var (the user generates it in
+//!    Firebase console > Project settings > Service accounts — it is
+//!    a secret, it never goes in the repo or in chat).
+//! 2. Build a short-lived JWT (RS256, signed with the account's PEM
+//!    private key via `ring`) and exchange it at Google's OAuth2
+//!    token endpoint for an access token (cached in memory until
+//!    ~1 minute before expiry).
+//! 3. POST the message to
+//!    `https://fcm.googleapis.com/v1/projects/{project}/messages:send`
+//!    with `android.priority: HIGH` so it wakes a dozing phone.
+//!
+//! HONEST LIMIT: this sends the push. It cannot make a live call
+//! ring on a fully-closed phone — a WebRTC offer needs a live
+//! socket, which a closed app does not have. The missed-call push
+//! is the closed-app call behaviour: the user sees "Missed video
+//! call" and can call back. Do not claim live-call ringing on a
+//! killed app anywhere.
+//!
+//! Project id: `FCM_PROJECT_ID` env var wins, otherwise the
+//! `project_id` inside the service-account JSON. Firebase project
+//! for Buraq is `buraq-69`.
+
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use ring::{rand::SystemRandom, rsa::KeyPair, signature::RSA_PKCS1_SHA256};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
+const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+const FCM_SEND_URL: &str = "https://fcm.googleapis.com/v1/projects/{project}/messages:send";
+
+/// A Google service-account JSON (as downloaded from Firebase
+/// console > Project settings > Service accounts). Only the fields
+/// this client needs; extra fields in the file are ignored.
+#[derive(Debug, Deserialize)]
+pub struct ServiceAccount {
+    pub client_email: String,
+    pub private_key: String,
+    pub project_id: String,
+    #[serde(default = "default_token_uri")]
+    pub token_uri: String,
+}
+
+fn default_token_uri() -> String {
+    DEFAULT_TOKEN_URI.to_string()
+}
+
+/// Load + parse the service account from `FCM_SERVICE_ACCOUNT_JSON`.
+/// The JSON may be pasted as one line in a Render env var — serde
+/// handles the `\n` escapes inside `private_key`.
+pub fn load_service_account() -> Result<ServiceAccount, String> {
+    let raw = std::env::var("FCM_SERVICE_ACCOUNT_JSON")
+        .map_err(|_| "FCM_SERVICE_ACCOUNT_JSON is not set".to_string())?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("FCM_SERVICE_ACCOUNT_JSON is empty".to_string());
+    }
+    serde_json::from_str(raw)
+        .map_err(|e| format!("FCM_SERVICE_ACCOUNT_JSON is not valid JSON: {e}"))
+}
+
+/// Project id for the FCM send URL: `FCM_PROJECT_ID` wins, else the
+/// `project_id` from the service-account JSON.
+pub fn project_id(creds: &ServiceAccount) -> String {
+    match std::env::var("FCM_PROJECT_ID") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => creds.project_id.clone(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedToken {
+    access_token: String,
+    /// Unix seconds when the token stops being usable.
+    expires_at: i64,
+}
+
+/// Outcome of one FCM HTTP v1 send attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FcmSend {
+    /// FCM accepted the message (HTTP 2xx).
+    Sent,
+    /// The device token is dead (HTTP 404/410, or an UNREGISTERED
+    /// error) — the app was uninstalled or the token rotated.
+    /// Callers must delete the stored token.
+    InvalidToken,
+    /// Anything else (no access token, network error, FCM 4xx/5xx).
+    Failed,
+}
+
+/// Minimal FCM HTTP v1 client: one reqwest client (10s timeout) +
+/// an in-memory OAuth2 access-token cache. Cheap to construct;
+/// `AppState` holds one in an `Arc`.
+pub struct FcmClient {
+    http: reqwest::Client,
+    cached: Mutex<Option<CachedToken>>,
+}
+
+impl FcmClient {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            cached: Mutex::new(None),
+        }
+    }
+
+    /// OAuth2 access token for the service account, from the cache
+    /// when it is still valid (with a 60s safety margin), otherwise
+    /// fetched fresh via the signed-JWT exchange.
+    pub async fn access_token(&self, creds: &ServiceAccount) -> Result<String, String> {
+        {
+            let guard = self.cached.lock().await;
+            if let Some(c) = guard.as_ref() {
+                if c.expires_at > chrono::Utc::now().timestamp() + 60 {
+                    return Ok(c.access_token.clone());
+                }
+            }
+        }
+        let jwt = build_jwt(creds)?;
+        let resp = self
+            .http
+            .post(creds.token_uri.as_str())
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                ),
+                ("assertion", jwt.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("OAuth2 token request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("OAuth2 token endpoint returned {status}: {text}"));
+        }
+        let token: TokenResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("OAuth2 token endpoint returned bad JSON: {e}"))?;
+        let expires_in = if token.expires_in > 0 {
+            token.expires_in
+        } else {
+            3600
+        };
+        let expires_at = chrono::Utc::now().timestamp() + expires_in;
+        let access = token.access_token.clone();
+        *self.cached.lock().await = Some(CachedToken {
+            access_token: token.access_token,
+            expires_at,
+        });
+        Ok(access)
+    }
+
+    /// Send one push. `data` is a string map — the Flutter app reads
+    /// `chat_id` / `type` / `from` from it on notification tap.
+    pub async fn send_message(
+        &self,
+        project: &str,
+        creds: &ServiceAccount,
+        device_token: &str,
+        title: &str,
+        body: &str,
+        data: &[(String, String)],
+    ) -> FcmSend {
+        let access = match self.access_token(creds).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("FCM: could not get OAuth2 access token: {e}");
+                return FcmSend::Failed;
+            }
+        };
+        let data_map: serde_json::Map<String, serde_json::Value> = data
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        let payload = serde_json::json!({
+            "message": {
+                "token": device_token,
+                "notification": { "title": title, "body": body },
+                "data": data_map,
+                "android": { "priority": "HIGH" },
+            }
+        });
+        let url = FCM_SEND_URL.replace("{project}", project);
+        let resp = match self
+            .http
+            .post(url)
+            .bearer_auth(access)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("FCM send request failed: {e}");
+                return FcmSend::Failed;
+            }
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return FcmSend::Sent;
+        }
+        let text = resp.text().await.unwrap_or_default();
+        // UNREGISTERED (or 404/410) = the token is dead: the app was
+        // uninstalled or the token rotated. Never retry it forever.
+        if status.as_u16() == 404
+            || status.as_u16() == 410
+            || text.contains("UNREGISTERED")
+        {
+            return FcmSend::InvalidToken;
+        }
+        tracing::warn!("FCM send failed ({status}): {text}");
+        FcmSend::Failed
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: i64,
+}
+
+/// Build the signed JWT for the OAuth2 service-account exchange:
+/// header `{"alg":"RS256","typ":"JWT"}`, claims `iss` (service
+/// account email), `scope` (firebase.messaging), `aud` (token uri),
+/// `iat`/`exp` (now / now+3600). Signed RS256 with the PEM private
+/// key (converted PEM -> DER, then `ring`).
+fn build_jwt(creds: &ServiceAccount) -> Result<String, String> {
+    let now = chrono::Utc::now().timestamp();
+    let header = serde_json::json!({"alg": "RS256", "typ": "JWT"});
+    let claims = serde_json::json!({
+        "iss": creds.client_email,
+        "scope": FCM_SCOPE,
+        "aud": creds.token_uri,
+        "exp": now + 3600,
+        "iat": now,
+    });
+    let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string());
+    let claims_b64 = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let signing_input = format!("{header_b64}.{claims_b64}");
+    let der = pem_to_der(&creds.private_key)?;
+    let key_pair =
+        KeyPair::from_der(&der).map_err(|_| "invalid service-account private key".to_string())?;
+    let rng = SystemRandom::new();
+    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &rng,
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| "failed to sign service-account JWT".to_string())?;
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature)
+    ))
+}
+
+/// Strip the `-----BEGIN/END PRIVATE KEY-----` lines and base64-decode
+/// the rest (PKCS#8 DER).
+fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
+    let b64: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    if b64.is_empty() {
+        return Err("service-account private_key is empty".to_string());
+    }
+    STANDARD
+        .decode(b64)
+        .map_err(|_| "service-account private_key is not valid base64 PEM".to_string())
+}

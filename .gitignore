@@ -3,7 +3,7 @@
 # NOTE: Cargo.lock is intentionally NOT ignored — this is a binary, so
 # the lockfile is committed for reproducible builds.
 # Local runtime data — the SQLite DB, media blobs, and secrets.
-# NEVER commit these. Back up data/signal.db separately, encrypted.
+# NEVER commit these. Back up data/buraq.db separately, encrypted.
 data/
 .env
 # Editor / OS

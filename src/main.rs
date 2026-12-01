@@ -1,4 +1,4 @@
-//! Signal clone — Phase 1 Axum server.
+//! Buraq — Axum server.
 //!
 //! The server is ONLY a relay / postman:
 //!   * register / login by username + password (Argon2id hashes only)
@@ -13,9 +13,11 @@
 //! No paid service anywhere (see README.md — zero-cost rule).
 
 mod auth;
+mod backup;
 mod db;
 mod delivery;
 mod errors;
+mod fcm;
 mod handlers;
 mod media;
 mod ratelimit;
@@ -43,12 +45,21 @@ async fn main() {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "signal_axum_server=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "buraq_server=info,tower_http=info".into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
 
     let config = Arc::new(Config::from_env());
+    // DB BACKUP (v0.3.0): log whether backup is on, and restore from
+    // the private GitHub backup BEFORE init_db opens/creates the DB —
+    // on Render free the file is wiped on every redeploy, so a fresh
+    // container starts with no users unless the backup is restored.
+    // Read the backup env once so the disabled warning is logged
+    // exactly once at boot (not once per function that checks it).
+    let backup_cfg = backup::BackupConfig::from_env();
+    backup::log_boot_status(&backup_cfg);
+    backup::maybe_restore(&config, &backup_cfg).await;
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
     stories::ensure_story_tables(&conn).expect("failed to create story tables");
     share::init_share_tables(&conn).expect("failed to init share tables");
@@ -63,6 +74,7 @@ async fn main() {
         limiter: Arc::new(ratelimit::RateLimiter::new()),
         peers: Arc::new(Mutex::new(HashMap::new())),
         media_dir: config.media_dir.clone(),
+        fcm: Arc::new(fcm::FcmClient::new()),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older
@@ -127,10 +139,18 @@ async fn main() {
                 for rel in stale_avatars {
                     let _ = std::fs::remove_file(janitor.media_dir.join(rel));
                 }
+                // DB BACKUP (v0.3.0): hourly encrypted backup to the
+                // private GitHub repo (no-op when backup is disabled).
+                // The first interval tick fires at once, so the first
+                // backup also happens shortly after boot.
+                backup::backup_now(janitor.clone()).await;
             }
         });
     }
 
+    // Keep a clone for the shutdown backup: the Router takes `state`
+    // by value below, so clone before it is moved.
+    let shutdown_backup_state = state.clone();
     let app = Router::new()
         .route("/", get(handlers::root))
         .route("/health", get(handlers::health))
@@ -142,7 +162,10 @@ async fn main() {
         .route("/users/:username/avatar", get(handlers::get_avatar))
         .route("/users/me/display-name", post(handlers::set_display_name))
         .route("/users/me/username", post(handlers::set_username))
-        .route("/users/me/avatar", post(handlers::upload_avatar))
+        .route(
+            "/users/me/avatar",
+            post(handlers::upload_avatar).delete(handlers::delete_avatar),
+        )
         .route("/groups", post(handlers::create_group))
         .route("/groups/mine", get(handlers::list_my_groups))
         .route("/groups/:id/messages", post(handlers::send_group_message))
@@ -179,7 +202,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind server port");
-    tracing::info!(port = config.port, "signal-clone server (Phase 1) listening on {}", addr);
+    tracing::info!(port = config.port, "buraq-server listening on {}", addr);
     tracing::info!("health check: curl http://localhost:{}/health", config.port);
 
     axum::serve(
@@ -189,6 +212,14 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
+    // DB BACKUP (v0.3.0): one last encrypted backup on SIGTERM /
+    // Ctrl+C, best-effort with a short timeout so shutdown never
+    // hangs on the network. No-op when backup is disabled.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        backup::backup_now(shutdown_backup_state),
+    )
+    .await;
 }
 
 async fn shutdown_signal() {

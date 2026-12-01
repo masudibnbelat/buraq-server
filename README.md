@@ -1,9 +1,9 @@
-# Signal Clone — Axum Server (Phase 1)
+# Buraq — Axum Server
 
 The server is **only a relay / postman**. It delivers encrypted envelopes
 and stores nothing it can read:
 
-| Stored on the server (SQLite `data/signal.db`) | NEVER stored |
+| Stored on the server (SQLite `data/buraq.db`) | NEVER stored |
 |---|---|
 | username, Argon2id password hash | plaintext messages |
 | Argon2id hash of the date of birth (optional, identification only) | private keys |
@@ -48,18 +48,37 @@ cp .env.example .env
 # Edit .env — set a real TOKEN_SECRET:
 #   openssl rand -hex 32
 
-# 3. Run (creates data/signal.db on first start)
+# 3. Run (creates data/buraq.db on first start)
 cargo run
 # Listening on 0.0.0.0:3000 — health check:
 curl http://localhost:3000/health
 # {"status":"ok","version":"0.1.0","phase":1}
 ```
 
+## Encrypted DB backup (v0.3.0) — Render free wipes the DB on redeploy
+
+`data/buraq.db` lives inside the container, so every Render redeploy
+deletes all accounts. The server therefore backs the DB up encrypted
+(AES-256-GCM) to a PRIVATE GitHub repo as `buraq.db.enc`, after every
+registration, hourly, and on shutdown, and restores it on boot when
+the local DB is missing or has zero users. Set these env vars
+(full steps in DEPLOY-NOTES.md):
+
+- `GITHUB_BACKUP_TOKEN` — fine-grained PAT, Contents read+write, one private repo only
+- `GITHUB_BACKUP_REPO` — `owner/repo`
+- `BACKUP_KEY` — 64 hex chars (`openssl rand -hex 32`), never change it afterwards
+
+Without them the server logs `DB backup DISABLED` at boot and works
+exactly as before — but the next redeploy will wipe accounts again.
+Avatars are backed up too (v0.4.0): the avatars dir is packed into a
+second encrypted file, `avatars.enc`, in the same repo. Other media
+files under `data/media` are NOT backed up.
+
 Release build (what the VPS runs):
 
 ```bash
 cargo build --release
-./target/release/signal-axum-server
+./target/release/buraq-server
 ```
 
 ## Environment variables
@@ -67,10 +86,13 @@ cargo build --release
 | Variable | Default | Notes |
 |---|---|---|
 | `PORT` | `3000` | Listens on `0.0.0.0:$PORT`. |
-| `DATABASE_PATH` | `data/signal.db` | SQLite file. Back it up separately, encrypted. |
+| `DATABASE_PATH` | `data/buraq.db` | SQLite file. Back it up separately, encrypted. |
 | `MEDIA_DIR` | `data/media` | Encrypted blobs + `tmp/` chunk staging + `avatars/` (profile pictures). |
 | `TOKEN_SECRET` | *(random per restart)* | **Required in production.** `openssl rand -hex 32`. If unset, tokens die on every restart — by design, never a fixed default. |
-| `RUST_LOG` | `info` | `signal_axum_server=debug` for verbose logs. |
+| `RUST_LOG` | `info` | `buraq_server=debug` for verbose logs. |
+| `GITHUB_BACKUP_TOKEN` | *(none)* | Fine-grained PAT, Contents read+write, one private repo only. Backup disabled without it. |
+| `GITHUB_BACKUP_REPO` | *(none)* | `owner/repo` of the private backup repo. |
+| `BACKUP_KEY` | *(none)* | 64 hex chars (`openssl rand -hex 32`). Never change it afterwards — old backups become unreadable. |
 
 ## API — full table
 
@@ -232,23 +254,23 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
 
 # Get the code (or scp the release binary instead of building on the VPS)
-git clone https://github.com/masudibnbelat/signal-clone-server.git
-cd signal-clone-server
+git clone https://github.com/masudibnbelat/buraq-server.git
+cd buraq-server
 cp .env.example .env
 # Edit .env: TOKEN_SECRET=$(openssl rand -hex 32), PORT=3000
 
 cargo build --release
 
 # Install as a service
-sudo useradd --system --create-home --home-dir /opt/signal-server signal
-sudo mkdir -p /opt/signal-server/data
-sudo cp target/release/signal-axum-server /opt/signal-server/
-sudo cp systemd/signal-server.service /etc/systemd/system/
-sudo nano /etc/systemd/system/signal-server.service   # set TOKEN_SECRET!
-sudo chown -R signal:signal /opt/signal-server
+sudo useradd --system --create-home --home-dir /opt/buraq-server buraq
+sudo mkdir -p /opt/buraq-server/data
+sudo cp target/release/buraq-server /opt/buraq-server/
+sudo cp systemd/buraq-server.service /etc/systemd/system/
+sudo nano /etc/systemd/system/buraq-server.service   # set TOKEN_SECRET!
+sudo chown -R buraq:buraq /opt/buraq-server
 sudo systemctl daemon-reload
-sudo systemctl enable --now signal-server
-sudo systemctl status signal-server
+sudo systemctl enable --now buraq-server
+sudo systemctl status buraq-server
 curl http://127.0.0.1:3000/health
 ```
 
@@ -289,21 +311,21 @@ nginx + certbot: one file, certificates renew themselves.
 ### Updating the server
 
 ```bash
-cd signal-clone-server && git pull && cargo build --release
-sudo cp target/release/signal-axum-server /opt/signal-server/
-sudo systemctl restart signal-server
-sudo journalctl -u signal-server -f
+cd buraq-server && git pull && cargo build --release
+sudo cp target/release/buraq-server /opt/buraq-server/
+sudo systemctl restart buraq-server
+sudo journalctl -u buraq-server -f
 ```
 
 ### Backups
 
-`data/signal.db` is the whole server state (usernames + hashes + keys).
+`data/buraq.db` is the whole server state (usernames + hashes + keys).
 Back it up encrypted, off the VPS, e.g.:
 
 ```bash
-# On the VPS, as the signal user:
-sqlite3 /opt/signal-server/data/signal.db ".backup /tmp/signal-backup.db"
-# then copy /tmp/signal-backup.db somewhere safe and delete the copy.
+# On the VPS, as the buraq user:
+sqlite3 /opt/buraq-server/data/buraq.db ".backup /tmp/buraq-backup.db"
+# then copy /tmp/buraq-backup.db somewhere safe and delete the copy.
 ```
 
 If the DB is lost, accounts cannot be recovered — there is no other
@@ -341,7 +363,7 @@ Wiring checklist for that task (from the frontend README):
 ## Project layout
 
 ```
-signal-axum-server/
+buraq-server/
 ├── Cargo.toml            # axum 0.7 + tokio, rusqlite (bundled), argon2, bip39
 ├── src/
 │   ├── main.rs           # config, router, graceful shutdown, janitor task
@@ -355,7 +377,7 @@ signal-axum-server/
 │   └── errors.rs         # JSON ApiError
 ├── .env.example
 ├── .gitignore
-├── systemd/signal-server.service
+├── systemd/buraq-server.service
 └── Dockerfile            # optional; binary + systemd is recommended
 ```
 

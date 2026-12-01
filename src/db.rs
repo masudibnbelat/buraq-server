@@ -316,6 +316,20 @@ pub fn set_avatar_path(
     Ok(())
 }
 
+/// Clear a stale avatar path: the file is gone (e.g. a Render
+/// restart wiped it) but the DB still claims an avatar, so
+/// has_avatar would lie forever. v0.4.0.
+pub fn clear_avatar_path(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE users SET avatar_path = NULL WHERE id = ?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
 pub fn set_password(conn: &Connection, user_id: &str, new_hash: &str) -> Result<(), rusqlite::Error> {
     conn.execute(
         "UPDATE users SET password_hash = ?1 WHERE id = ?2",

@@ -148,6 +148,9 @@ pub async fn user_form(
     db::create_user(&db, &user)?;
     let (token, expires_at) = auth::issue_token(&state.config.token_secret, &user.id);
     tracing::info!(username = %user.username, "registered new user (user-form)");
+    // DB BACKUP (v0.3.0): this is the endpoint the app actually uses
+    // to register — back the DB up at once, fire-and-forget.
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok((
         axum::http::StatusCode::CREATED,
         Json(UserFormRes {

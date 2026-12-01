@@ -20,10 +20,12 @@
 //! * `{"type":"typing","to":"<username>"}` and
 //!   `{"type":"signal","to":"<username>","payload":{...}}` (call
 //!   setup SDP/ICE for Phase 3) are forwarded live-only, never stored
-//!   — EXCEPT a call `offer` to an offline peer: that is stored as a
-//!   `missed-call` envelope so the peer sees it on their next connect
-//!   (see handle_frame). ICE/answer/hangup/decline/share signals are
-//!   still live-only.
+//!   — EXCEPT a call `offer` to an offline peer, which is stored as
+//!   a `missed-call` envelope (v1.1.14) so the peer sees it on their
+//!   next connect instead of the call vanishing silently.
+//!   Signal frames also carry `from_username` (v1.1.14): `from` is
+//!   the sender's user id (a UUID), which the client cannot answer
+//!   to — the username is what the client routes the answer to.
 //! * On connect the server immediately delivers any stored envelopes,
 //!   then deletes ONLY the ones whose frame the socket accepted —
 //!   anything unsent stays stored for the next connect (v0.2.0: it
@@ -38,7 +40,7 @@
 //!   {"type":"sent"|"queued","id":"..."}   — ack for a send
 //!   {"type":"delivered"|"read","id":"...","from":"<reader user-id>","by":"<reader username>"}
 //!   {"type":"typing","from":"<user-id>"}
-//!   {"type":"signal","from":"<user-id>","payload":{...}}
+//!   {"type":"signal","from":"<user-id>","from_username":"<username>","payload":{...}}
 //!   {"type":"recovery_warning","message":"..."} — sent on connect when
 //!   a recovery is pending on this account (old-device warning).
 
@@ -304,13 +306,42 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
             if online {
                 reply(state, from_user_id, &json!({"type": "sent", "id": envelope_id})).await;
             } else {
-                let db = state.db.lock().await;
-                delivery::store_envelope_dedup(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
-                // Closed-app push hook (v1.1.26): today this only
-                // logs unless FCM env vars are set (see
-                // FIREBASE_SETUP.md) — calling it changes nothing
-                // until the server actually gains an FCM v1 client.
-                delivery::try_send_fcm_push(&db, &to_user_id, "Buraq", "New message");
+                // Store the envelope, and fetch the sender username
+                // + the recipient's FCM token inside the lock — then
+                // DROP the guard before the network call. The DB
+                // MutexGuard must never be held across an FCM await.
+                let (from_username, fcm_token) = {
+                    let db = state.db.lock().await;
+                    delivery::store_envelope_dedup(&db, &envelope_id, &to_user_id, from_user_id, envelope)?;
+                    let from_username = db::get_user_by_id(&db, from_user_id)
+                        .ok()
+                        .flatten()
+                        .map(|u| u.username)
+                        .unwrap_or_default();
+                    let fcm_token = delivery::get_fcm_token(&db, &to_user_id);
+                    (from_username, fcm_token)
+                };
+                // Closed-app push (v0.3.0): real FCM HTTP v1 send.
+                // `chat_id` is the contract with the app's
+                // notification-tap handler ('live-<username>').
+                let data = vec![
+                    ("type".to_string(), "message".to_string()),
+                    (
+                        "chat_id".to_string(),
+                        format!("live-{from_username}"),
+                    ),
+                    ("from".to_string(), from_username.clone()),
+                    ("preview".to_string(), "New message".to_string()),
+                ];
+                delivery::try_send_fcm_push(
+                    state,
+                    fcm_token,
+                    &to_user_id,
+                    "Buraq",
+                    "New message",
+                    &data,
+                )
+                .await;
                 reply(state, from_user_id, &json!({"type": "queued", "id": envelope_id})).await;
             }
         }
@@ -437,25 +468,60 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     });
                     let envelope = STANDARD.encode(inner.to_string());
                     let missed_id = uuid::Uuid::new_v4().to_string();
-                    {
+                    // Store the envelope and fetch the FCM token
+                    // inside the lock, then DROP the guard before the
+                    // network call — the DB MutexGuard must never be
+                    // held across an FCM await.
+                    let fcm_token = {
                         let db = state.db.lock().await;
                         delivery::store_envelope_dedup(
                             &db, &missed_id, &to_user_id, from_user_id, &envelope,
                         )?;
-                        // Closed-app push hook (v1.1.26): logs only
-                        // until FCM is configured — see
-                        // FIREBASE_SETUP.md.
-                        delivery::try_send_fcm_push(
-                            &db,
-                            &to_user_id,
-                            "Buraq",
-                            if is_video {
-                                "Missed video call"
-                            } else {
-                                "Missed voice call"
-                            },
-                        );
-                    }
+                        delivery::get_fcm_token(&db, &to_user_id)
+                    };
+                    // OFFLINE-SIGNAL REPLY (v0.4.2): the caller is
+                    // waiting on an answer that will never come —
+                    // tell it at once that the peer is offline, so
+                    // the call screen can stop ringing and show
+                    // "offline" instead of hanging. Best-effort via
+                    // reply(): the sender is connected by definition
+                    // (it just sent this frame). The missed-call
+                    // envelope above is unchanged.
+                    reply(
+                        state,
+                        from_user_id,
+                        &json!({"type": "signal_offline", "to": to_username}),
+                    )
+                    .await;
+                    // Closed-app push (v0.3.0): real FCM HTTP v1
+                    // send. `caller_username` is the same username
+                    // as `from_username` above (both looked up from
+                    // the DB, never trusted from the client).
+                    // HONEST LIMIT: this push tells the user they
+                    // missed a call — it cannot ring a live call on
+                    // a fully-closed phone.
+                    let data = vec![
+                        ("type".to_string(), "missed_call".to_string()),
+                        ("from".to_string(), caller_username.clone()),
+                        ("is_video".to_string(), is_video.to_string()),
+                        (
+                            "chat_id".to_string(),
+                            format!("live-{caller_username}"),
+                        ),
+                    ];
+                    delivery::try_send_fcm_push(
+                        state,
+                        fcm_token,
+                        &to_user_id,
+                        "Buraq",
+                        if is_video {
+                            "Missed video call"
+                        } else {
+                            "Missed voice call"
+                        },
+                        &data,
+                    )
+                    .await;
                     tracing::info!(
                         to_user_id = %to_user_id,
                         is_video,

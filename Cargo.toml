@@ -1,8 +1,8 @@
 [package]
-name = "signal-axum-server"
-version = "0.2.1"
+name = "buraq-server"
+version = "0.5.0"
 edition = "2021"
-description = "Signal clone Phase 1 server — Axum relay only. Never stores plaintext messages."
+description = "Buraq server — Axum relay only. Never stores plaintext messages."
 license = "MIT"
 
 [dependencies]
@@ -27,6 +27,15 @@ rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock"] }
 futures-util = "0.3"
+# Encrypted DB backup to a private GitHub repo (v0.3.0): AES-256-GCM
+# for the backup file, reqwest (rustls) for the GitHub Contents API.
+aes-gcm = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
+# FCM HTTP v1 push (v0.3.0): reqwest over rustls ONLY — the offline
+# cargo cache has no openssl-sys build path, so default-tls /
+# native-tls must never be enabled. ring signs the service-account
+# JWT (RS256) for the Google OAuth2 token exchange.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"

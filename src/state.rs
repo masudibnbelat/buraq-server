@@ -1,7 +1,7 @@
 //! Shared server state: configuration (from env) and the `AppState`
 //! every handler receives (database, rate limiter, online peers).
 
-use crate::ratelimit::RateLimiter;
+use crate::{fcm::FcmClient, ratelimit::RateLimiter};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
 
@@ -20,7 +20,7 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
         let database_path =
-            std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/signal.db".to_string());
+            std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/buraq.db".to_string());
         let media_dir = PathBuf::from(
             std::env::var("MEDIA_DIR").unwrap_or_else(|_| "data/media".to_string()),
         );
@@ -63,4 +63,8 @@ pub struct AppState {
     /// its connection id still matches this socket.
     pub peers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
     pub media_dir: PathBuf,
+    /// FCM HTTP v1 client (v0.3.0): one reqwest client + an in-memory
+    /// OAuth2 access-token cache. Never holds the DB lock — see
+    /// delivery::try_send_fcm_push.
+    pub fcm: Arc<FcmClient>,
 }

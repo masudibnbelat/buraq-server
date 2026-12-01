@@ -9,6 +9,7 @@
 //!           POST /recovery/start   POST /recovery/confirm
 //! Authed (Bearer token, or ?token= for downloads): POST /recovery/cancel
 //!           POST /users/me/display-name   POST /users/me/avatar
+//!           DELETE /users/me/avatar
 //!           POST /groups   GET /groups/mine
 //!           POST /groups/:id/messages
 //!
@@ -86,7 +87,7 @@ fn rate_limited(
 
 pub async fn root() -> Json<serde_json::Value> {
     Json(json!({
-        "name": "signal-clone-server",
+        "name": "buraq-server",
         "phase": 1,
         "status": "ok",
         "description": "Axum relay only — it delivers encrypted envelopes, it never reads messages.",
@@ -169,6 +170,11 @@ pub async fn register(
     db::create_user(&db, &user)?;
     let (token, expires_at) = auth::issue_token(&state.config.token_secret, &user.id);
     tracing::info!(username = %user.username, "registered new user");
+    // DB BACKUP (v0.3.0): a new account exists now — back the DB up
+    // at once (fire-and-forget; never blocks or fails the response).
+    // The db lock guard drops when this function returns, so the
+    // backup's checkpoint runs after the insert is committed.
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok((
         StatusCode::CREATED,
         Json(RegisterRes {
@@ -345,6 +351,13 @@ pub async fn set_display_name(
         ));
     }
     let db = state.db.lock().await;
+    // FALSE-SUCCESS FIX (v0.4.1): require_auth only verifies the
+    // token signature — a wiped DB leaves a valid token with no user
+    // row, and the UPDATE below would silently affect 0 rows while
+    // this returned 200. Same check as set_username.
+    if db::get_user_by_id(&db, &user_id)?.is_none() {
+        return Err(ApiError::unauthorized("unknown user — log in again"));
+    }
     db::set_display_name(&db, &user_id, Some(&name))?;
     db::touch_last_active(&db, &user_id)?;
     Ok(Json(json!({ "display_name": name })))
@@ -396,6 +409,20 @@ pub async fn upload_avatar(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = require_auth(&state, &headers, &query)?;
+    // FALSE-SUCCESS FIX (v0.4.1): require_auth only verifies the
+    // token signature — if the DB was wiped (Render redeploy) the
+    // user row is gone but the token still verifies, and the UPDATEs
+    // below would silently affect 0 rows while this returned 200
+    // {"has_avatar": true} (the app then said "Profile photo
+    // updated." for a photo nobody could ever see). Check the row
+    // exists first, like set_username already does — before writing
+    // any file, so no orphan avatar is left on disk either.
+    {
+        let db = state.db.lock().await;
+        if db::get_user_by_id(&db, &user_id)?.is_none() {
+            return Err(ApiError::unauthorized("unknown user — log in again"));
+        }
+    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -437,29 +464,78 @@ pub async fn upload_avatar(
     let db = state.db.lock().await;
     db::set_avatar_path(&db, &user_id, &rel_path)?;
     db::touch_last_active(&db, &user_id)?;
+    // AVATAR BACKUP (v0.4.0): a new photo exists now — back the DB
+    // AND the avatars up at once (fire-and-forget; the db lock
+    // guard drops when this function returns, so the backup runs
+    // after the path is committed).
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok(Json(json!({ "has_avatar": true })))
+}
+
+/// Delete my profile photo (v0.4.2): clears avatar_path in the DB
+/// AND deletes the avatar file from disk, so no orphan file is
+/// left behind and has_avatar stops claiming a photo. Same
+/// false-success guard as upload_avatar (v0.4.1): 401 "unknown
+/// user" when the user row is gone. Deleting when there is no
+/// avatar is still 200 {"has_avatar": false} — idempotent, so the
+/// client can call it without checking first.
+pub async fn delete_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let rel_path = {
+        let db = state.db.lock().await;
+        let user = db::get_user_by_id(&db, &user_id)?
+            .ok_or_else(|| ApiError::unauthorized("unknown user — log in again"))?;
+        user.avatar_path
+    };
+    if let Some(rel) = rel_path {
+        // File already gone (e.g. a Render restart wiped it)? The
+        // DB flag is what matters — a missing file is not an error.
+        let _ = std::fs::remove_file(state.media_dir.join(&rel));
+        let db = state.db.lock().await;
+        db::clear_avatar_path(&db, &user_id)?;
+        db::touch_last_active(&db, &user_id)?;
+        // AVATAR BACKUP (v0.4.0): the DB changed — back it up at
+        // once (fire-and-forget, like upload_avatar) so the backup
+        // never resurrects the deleted photo.
+        tokio::spawn(crate::backup::backup_now(state.clone()));
+    }
+    Ok(Json(json!({ "has_avatar": false })))
 }
 
 pub async fn get_avatar(
     State(state): State<AppState>,
     Path(username): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (rel_path, content_type) = {
+    let (user_id, rel_path, content_type) = {
         let db = state.db.lock().await;
         let user = db::get_user_by_username(&db, &username)?
             .ok_or_else(|| ApiError::not_found("no such username"))?;
         let rel = user
             .avatar_path
+            .clone()
             .ok_or_else(|| ApiError::not_found("no avatar"))?;
         let ct = if rel.ends_with(".png") {
             "image/png"
         } else {
             "image/jpeg"
         };
-        (rel, ct)
+        (user.id, rel, ct)
     };
-    let bytes = std::fs::read(state.media_dir.join(&rel_path))
-        .map_err(|_| ApiError::not_found("no avatar"))?;
+    let bytes = match std::fs::read(state.media_dir.join(&rel_path)) {
+        Ok(b) => b,
+        Err(_) => {
+            // The file is gone (a Render restart wiped it) but the
+            // DB still claims an avatar — clear the stale flag so
+            // has_avatar stops lying, then 404 honestly (v0.4.0).
+            let db = state.db.lock().await;
+            let _ = db::clear_avatar_path(&db, &user_id);
+            return Err(ApiError::not_found("no avatar"));
+        }
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
