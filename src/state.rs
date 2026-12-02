@@ -93,6 +93,17 @@ pub struct AppState {
     /// (a new tab replaces the old one); unregister only removes
     /// the entry when it still belongs to THIS socket.
     pub share_viewers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
+    /// App share viewers (v0.6.6): room_id -> viewer user ids, as
+    /// recorded by POST /share/join. The host's Stop (revoke) and a
+    /// dead host socket must END the viewers' screens — the old
+    /// code only deleted the session row, so a viewer whose
+    /// share-bye signal was lost (or whose host was swiped away)
+    /// sat on a frozen last frame forever. notify_share_ended
+    /// (share.rs) pushes a share-bye to every id here AND to the
+    /// browser tab in share_viewers. In-memory only: a restart
+    /// drops it, and the viewers' own disconnect watchdogs are the
+    /// fallback then.
+    pub share_app_viewers: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 /// A call offer waiting for an offline callee (v0.6.0 push-to-ring).

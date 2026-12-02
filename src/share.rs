@@ -206,6 +206,18 @@ pub async fn join_share(
     let host = db::get_user_by_id(&db, &host_user_id)?
         .ok_or_else(|| ApiError::not_found("share link is invalid or expired"))?;
     db::touch_last_active(&db, &user_id)?;
+    // v0.6.6: remember WHO is watching this room, so a Stop
+    // (revoke) or a dead host socket can END their screen. The
+    // old code never recorded app viewers — revoke only deleted
+    // the row, and a viewer whose share-bye signal was lost sat
+    // on a frozen last frame forever.
+    {
+        let mut viewers = state.share_app_viewers.lock().await;
+        let list = viewers.entry(req.room_id.trim().to_string()).or_default();
+        if !list.contains(&user_id) {
+            list.push(user_id.clone());
+        }
+    }
     Ok(Json(json!({
         "room_id": req.room_id.trim(),
         "kind": kind,
@@ -226,16 +238,140 @@ pub async fn revoke_share(
     Json(req): Json<RevokeShareReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = require_auth(&state, &headers, &query)?;
+    let room_id = req.room_id.trim().to_string();
+    // Ownership first: only the host may kill a share. (Checked
+    // before the notify — otherwise anyone holding a link could
+    // end the viewers' screens.)
+    let is_host = {
+        let db = state.db.lock().await;
+        db.query_row(
+            "SELECT COUNT(*) FROM share_sessions WHERE room_id = ?1 AND host_user_id = ?2",
+            params![room_id, user_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    };
+    if !is_host {
+        return Err(ApiError::not_found("no such share session"));
+    }
+    // v0.6.6: END the viewers FIRST — the old code only deleted
+    // the row, so a viewer whose host-sent share-bye was lost
+    // kept watching a frozen last frame. The push below is the
+    // delivery the host's signal cannot guarantee.
+    let host_username = {
+        let db = state.db.lock().await;
+        db::get_user_by_id(&db, &user_id)?
+            .map(|u| u.username)
+            .unwrap_or_default()
+    };
+    notify_share_ended(&state, &room_id, &user_id, &host_username).await;
     let db = state.db.lock().await;
     let changed = db.execute(
         "DELETE FROM share_sessions WHERE room_id = ?1 AND host_user_id = ?2",
-        params![req.room_id.trim(), user_id],
+        params![room_id, user_id],
     )?;
     if changed == 0 {
         return Err(ApiError::not_found("no such share session"));
     }
-    tracing::info!(room_id = %req.room_id, "share session revoked");
+    tracing::info!(room_id = %room_id, "share session revoked");
     Ok(Json(json!({ "status": "revoked" })))
+}
+
+/// Push a `share-bye` to EVERY viewer of a room — app viewers
+/// (recorded by /share/join, reached over their normal /ws) and
+/// the browser tab (in `share_viewers`). The frame shape is the
+/// one both viewers already handle: the app's ShareService
+/// `_onSignal` 'share-bye' case and the browser page's
+/// `share-bye` handler. Best-effort per viewer: a dead channel
+/// is skipped, never an error.
+pub async fn notify_share_ended(
+    state: &AppState,
+    room_id: &str,
+    host_user_id: &str,
+    host_username: &str,
+) {
+    let frame = json!({
+        "type": "signal",
+        "from": host_user_id,
+        "from_username": host_username,
+        "payload": {
+            "kind": "share-bye",
+            "room_id": room_id,
+            "from": host_username,
+        },
+    })
+    .to_string();
+    // App viewers.
+    let viewer_ids = {
+        let mut viewers = state.share_app_viewers.lock().await;
+        viewers.remove(room_id).unwrap_or_default()
+    };
+    if !viewer_ids.is_empty() {
+        let peers = state.peers.lock().await;
+        for viewer_id in &viewer_ids {
+            if let Some((tx, _)) = peers.get(viewer_id) {
+                let _ = tx.send(frame.clone());
+            }
+        }
+    }
+    // Browser tab.
+    let viewers = state.share_viewers.lock().await;
+    if let Some((tx, _)) = viewers.get(room_id) {
+        let _ = tx.send(frame);
+    }
+}
+
+/// End every live share hosted by a user — called when their /ws
+/// socket dies (app swiped away / process killed) and does not
+/// come back inside the grace window (ws.rs). The host is gone,
+/// so the session is dead: viewers are told at once and the row
+/// is deleted, so a saved link dies too instead of 404-ing
+/// forever on a frozen screen.
+pub async fn end_shares_for_host(state: &AppState, host_user_id: &str) {
+    let rooms: Vec<(String, String)> = {
+        let db = state.db.lock().await;
+        let mut stmt = match db.prepare(
+            "SELECT room_id FROM share_sessions WHERE host_user_id = ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let rows = stmt.query_map(rusqlite::params![host_user_id], |r| {
+            Ok(r.get::<_, String>(0)?)
+        });
+        let mut out = Vec::new();
+        if let Ok(mapped) = rows {
+            for row in mapped.flatten() {
+                out.push((row, host_user_id.to_string()));
+            }
+        }
+        out
+    };
+    if rooms.is_empty() {
+        return;
+    }
+    let host_username = {
+        let db = state.db.lock().await;
+        db::get_user_by_id(&db, host_user_id)
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_default()
+    };
+    for (room_id, _) in &rooms {
+        notify_share_ended(state, room_id, host_user_id, &host_username).await;
+    }
+    let db = state.db.lock().await;
+    let _ = db.execute(
+        "DELETE FROM share_sessions WHERE host_user_id = ?1",
+        rusqlite::params![host_user_id],
+    );
+    tracing::info!(
+        user_id = %host_user_id,
+        rooms = rooms.len(),
+        "ended shares of disconnected host"
+    );
 }
 
 /// Janitor helper (call from main.rs next to cleanup_stale): drop

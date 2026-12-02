@@ -81,6 +81,7 @@ async fn main() {
         fcm: Arc::new(fcm::FcmClient::new()),
         pending_calls: Arc::new(Mutex::new(HashMap::new())),
         share_viewers: Arc::new(Mutex::new(HashMap::new())),
+        share_app_viewers: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older

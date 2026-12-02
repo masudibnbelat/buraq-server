@@ -2,28 +2,42 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Buraq — Live Share</title>
 <style>
+  /* v0.6.6 FULLSCREEN FIX — the before-state (user screenshot,
+     2026-12-02): a camera share showed LIVE but the video was a
+     small narrow portrait strip in the centre of a big black page
+     (.stage capped at 420px wide / 72vh, object-fit: contain, and
+     the header + footer shrank the viewport). The video now fills
+     the whole viewport — full width AND full height, object-fit:
+     cover, no black bars — for portrait camera AND landscape
+     screen video. The header/LIVE badge overlay the video instead
+     of shrinking it. Cropping the edges (cover) is deliberate:
+     the user asked for fill, not letterbox. */
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
   body {
-    background: #111214; color: #fff;
+    background: #000; color: #fff;
     font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    display: flex; flex-direction: column; min-height: 100vh;
+    height: 100vh; height: 100dvh; overflow: hidden;
   }
   header {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
     display: flex; align-items: center; gap: 10px;
-    padding: 14px 18px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 18px 14px;
+    background: linear-gradient(to bottom, rgba(0,0,0,.65), rgba(0,0,0,0));
+    pointer-events: none;
   }
+  header > * { pointer-events: auto; }
   .logo {
     width: 34px; height: 34px; border-radius: 50%;
     background: #2C6BED; color: #fff;
     display: flex; align-items: center; justify-content: center;
     font-weight: 800; font-size: 20px; flex: none;
   }
-  header h1 { font-size: 19px; font-weight: 700; letter-spacing: .2px; }
-  header .kind { color: #9aa0a6; font-size: 14px; margin-left: 2px; }
+  header h1 { font-size: 19px; font-weight: 700; letter-spacing: .2px; text-shadow: 0 1px 4px rgba(0,0,0,.6); }
+  header .kind { color: #d6d9dd; font-size: 14px; margin-left: 2px; text-shadow: 0 1px 4px rgba(0,0,0,.6); }
   .spacer { flex: 1; }
   .badge {
     background: #e02424; color: #fff; font-size: 12px; font-weight: 700;
@@ -31,21 +45,27 @@
     display: none;
   }
   .badge.on { display: inline-block; }
+  .fsbtn {
+    background: rgba(0,0,0,.45); color: #fff; border: 1px solid rgba(255,255,255,.35);
+    border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 600;
+    cursor: pointer; backdrop-filter: blur(4px);
+  }
+  .fsbtn:hover { background: rgba(0,0,0,.65); }
   main {
-    flex: 1; display: flex; align-items: center; justify-content: center;
-    padding: 0 16px 16px; min-height: 0;
+    position: fixed; inset: 0; width: 100%; height: 100%;
   }
   .stage {
-    position: relative; width: 100%; max-width: 960px;
-    aspect-ratio: 16 / 9; max-height: 72vh;
-    background: #000; border-radius: 18px; overflow: hidden;
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden;
   }
-  .stage.tall { aspect-ratio: 9 / 16; max-width: 420px; }
-  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  video {
+    width: 100%; height: 100%; object-fit: cover; background: #000;
+    display: block;
+  }
   .center {
-    position: absolute; inset: 0; display: flex; flex-direction: column;
+    position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 12px;
-    text-align: center; padding: 24px; color: #cfd3d8;
+    text-align: center; padding: 24px; color: #cfd3d8; background: #111214;
   }
   .center .big { font-size: 17px; font-weight: 600; color: #fff; }
   .center .small { font-size: 14px; color: #9aa0a6; max-width: 420px; line-height: 1.5; }
@@ -55,16 +75,19 @@
     animation: spin 1s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
-  button {
+  .center button {
     background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
     padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
   }
-  button:hover { background: #1f56c4; }
+  .center button:hover { background: #1f56c4; }
   footer {
-    padding: 0 18px 18px; text-align: center;
-    color: #9aa0a6; font-size: 13px;
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+    padding: 12px 18px calc(14px + env(safe-area-inset-bottom, 0px)); text-align: center;
+    color: #d6d9dd; font-size: 13px; text-shadow: 0 1px 4px rgba(0,0,0,.8);
+    background: linear-gradient(to top, rgba(0,0,0,.55), rgba(0,0,0,0));
+    pointer-events: none;
   }
-  footer b { color: #cfd3d8; font-weight: 600; }
+  footer b { color: #fff; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -74,6 +97,7 @@
   <span class="kind" id="kindLabel">Live share</span>
   <div class="spacer"></div>
   <span class="badge" id="liveBadge">● LIVE</span>
+  <button class="fsbtn" id="fsBtn" type="button" title="Fullscreen">⛶ Fullscreen</button>
 </header>
 <main>
   <div class="stage" id="stage">
@@ -102,7 +126,7 @@
   var liveBadge = document.getElementById("liveBadge");
   var kindLabel = document.getElementById("kindLabel");
   var footer = document.getElementById("footer");
-  var stage = document.getElementById("stage");
+  var fsBtn = document.getElementById("fsBtn");
 
   var ICE_SERVERS = [
     { urls: "stun:stun.l.google.com:19302" },
@@ -117,6 +141,25 @@
 
   var pc = null, ws = null, pendingIce = [], remoteDescSet = false;
   var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
+  var disconnectTimer = null;
+
+  // Fullscreen (v0.6.6): the button AND double-tap on the video.
+  // The video already fills the viewport; fullscreen hides the
+  // browser chrome too.
+  function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(function () {});
+      } else {
+        document.documentElement.requestFullscreen().catch(function () {});
+      }
+    } catch (e) {}
+  }
+  fsBtn.addEventListener("click", toggleFullscreen);
+  video.addEventListener("dblclick", toggleFullscreen);
+  document.addEventListener("fullscreenchange", function () {
+    fsBtn.textContent = document.fullscreenElement ? "⛶ Exit fullscreen" : "⛶ Fullscreen";
+  });
 
   function showState(title, text, spin) {
     center.style.display = "flex";
@@ -133,9 +176,21 @@
     if (ended) return;
     ended = true;
     if (watchTimer) clearTimeout(watchTimer);
+    if (disconnectTimer) clearTimeout(disconnectTimer);
+    // v0.6.6: a frozen last frame is the bug — clearing srcObject
+    // is what actually removes it. The old code did this too, but
+    // only on paths that ever fired (share-bye / ws close); the
+    // host dying silently never fired any of them. Now the
+    // disconnect watchdog + track-ended handler below also land
+    // here, and the server pushes share-bye on revoke AND on a
+    // dead host socket, so every end path clears the frame.
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
     video.srcObject = null;
+    video.load();
     showState(title, text, false);
+    var oldBtn = center.querySelector("button");
+    if (oldBtn) oldBtn.remove();
     var btn = document.createElement("button");
     btn.textContent = "Try again";
     btn.onclick = function () { window.location.reload(); };
@@ -158,6 +213,24 @@
     queued.forEach(function (c) {
       pc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {});
     });
+  }
+  // v0.6.6: the connection can die AFTER video started (host
+  // swiped away, network drop). The old handler only ended on
+  // "failed" AND only before any track arrived — after the first
+  // frame it ignored every state change, so the screen froze.
+  // Now: "disconnected" gets a 5 s grace (a brief blip recovers),
+  // then the share is over; "failed" ends at once; a track
+  // ending ends at once too.
+  function armDisconnectWatchdog() {
+    if (disconnectTimer) clearTimeout(disconnectTimer);
+    disconnectTimer = setTimeout(function () {
+      if (ended) return;
+      if (pc && (pc.connectionState === "disconnected" ||
+                 pc.connectionState === "failed" ||
+                 pc.connectionState === "closed")) {
+        showEnded("Share ended.", "The connection to the sharer was lost.");
+      }
+    }, 5000);
   }
 
   async function handleOffer(sdp) {
@@ -198,11 +271,23 @@
         video.srcObject = ev.streams[0];
         video.play().catch(function () {});
         showVideo();
+        // The sharer stopping the capture ends the track — that
+        // used to leave the last frame frozen on screen.
+        if (ev.track) {
+          ev.track.onended = function () {
+            if (!ended) showEnded("Share ended.", "The sharer stopped sharing.");
+          };
+        }
       }
     };
     pc.onconnectionstatechange = function () {
-      if (pc && pc.connectionState === "failed" && !trackSeen) {
-        showEnded("Connection failed.", "Check your connection and try again.");
+      if (!pc || ended) return;
+      if (pc.connectionState === "connected") {
+        if (disconnectTimer) clearTimeout(disconnectTimer);
+      } else if (pc.connectionState === "disconnected") {
+        armDisconnectWatchdog();
+      } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        showEnded("Share ended.", "The connection to the sharer was lost.");
       }
     };
 
@@ -237,9 +322,7 @@
       }
     };
     ws.onclose = function () {
-      if (!ended && !trackSeen) {
-        showEnded("Connection lost.", "The share ended or the connection dropped.");
-      } else if (!ended) {
+      if (!ended) {
         showEnded("Share ended.", "The sharer stopped sharing.");
       }
     };
@@ -265,7 +348,6 @@
     .then(function (info) {
       var isCamera = info.kind === "camera";
       kindLabel.textContent = isCamera ? "Camera share" : "Screen share";
-      if (isCamera) stage.classList.add("tall");
       footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
         "</b> is sharing their " + (isCamera ? "camera" : "screen") +
         " live — video only, no audio.";

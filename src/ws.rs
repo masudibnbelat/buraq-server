@@ -318,6 +318,31 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
             let mut last_ping = state.last_ping.lock().await;
             last_ping.remove(&user_id);
         }
+        // v0.6.6 — HOST DIED, END THE SHARE (grace window): if
+        // this user was hosting a screen/camera share and their
+        // socket does not come back in 10 s (app swiped away,
+        // process killed), the viewers would otherwise sit on a
+        // frozen last frame forever — the host is dead, so no
+        // share-bye can ever arrive. After the grace, end their
+        // shares server-side: viewers get a share-bye and the
+        // session is deleted. A reconnect inside the window (a
+        // network blip, a fast app restart) cancels it — the
+        // share survives a brief drop.
+        if stale {
+            let grace_state = state.clone();
+            let grace_user = user_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let still_gone = {
+                    let peers = grace_state.peers.lock().await;
+                    !peers.contains_key(&grace_user)
+                };
+                if still_gone {
+                    crate::share::end_shares_for_host(&grace_state, &grace_user)
+                        .await;
+                }
+            });
+        }
     }
     tracing::info!(user_id = %user_id, "websocket disconnected");
 }
