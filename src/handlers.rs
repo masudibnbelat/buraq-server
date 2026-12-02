@@ -833,6 +833,21 @@ pub struct GroupMessageReq {
     pub reply_kind: Option<String>,
     #[serde(default)]
     pub reply_id: Option<String>,
+    // Media / sticker (v1.4.37 / server 0.6.12): carried into
+    // every member's envelope, like the text itself. Without
+    // these a group sticker arrived as plain text ("sticker:...")
+    // and a group photo never arrived at all.
+    #[serde(default)]
+    pub media_kind: Option<String>,
+    #[serde(default)]
+    pub media_id: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    // Voice length in whole seconds (v1.4.41 / server 0.6.13):
+    // carried into every member's envelope, like media_kind.
+    // Without it every group voice showed 0:00 on the receivers.
+    #[serde(default)]
+    pub duration_sec: Option<i64>,
 }
 
 pub async fn send_group_message(
@@ -885,6 +900,23 @@ pub async fn send_group_message(
     }
     if let Some(reply_id) = &req.reply_id {
         envelope_json["reply_id"] = json!(reply_id);
+    }
+    // Media / sticker (v1.4.37 / server 0.6.12): same shape the
+    // client decodes for 1-1 messages, so members render stickers
+    // as stickers and auto-download group media.
+    if let Some(media_kind) = &req.media_kind {
+        envelope_json["media_kind"] = json!(media_kind);
+    }
+    if let Some(media_id) = &req.media_id {
+        envelope_json["media_id"] = json!(media_id);
+    }
+    if let Some(file_name) = &req.file_name {
+        envelope_json["file_name"] = json!(file_name);
+    }
+    // Voice length (v1.4.41 / server 0.6.13): same shape the
+    // client decodes for 1-1 messages.
+    if let Some(duration_sec) = &req.duration_sec {
+        envelope_json["duration_sec"] = json!(duration_sec);
     }
     let envelope = STANDARD.encode(envelope_json.to_string().as_bytes());
     let mut sent_to = 0usize;
