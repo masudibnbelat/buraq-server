@@ -287,7 +287,17 @@ pub async fn try_send_fcm_push(
 ) -> FcmOutcome {
     let token = match token {
         Some(t) if !t.trim().is_empty() => t,
-        _ => return FcmOutcome::NoToken,
+        _ => {
+            // v0.6.3: this used to return silently — when a user
+            // gets no push at all, the Render log showed nothing.
+            // A missing token means the app never registered one
+            // (first registration needs one app-open after login).
+            tracing::warn!(
+                to_user_id = %to_user_id,
+                "FCM: no token stored for user — push NOT sent (app must open once after login to register its token)"
+            );
+            return FcmOutcome::NoToken;
+        }
     };
     let creds = match crate::fcm::load_service_account() {
         Ok(c) => c,

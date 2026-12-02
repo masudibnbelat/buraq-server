@@ -686,6 +686,52 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     )
                     .await;
                 }
+                // v0.6.3 — SERVER-SIDE no-answer expiry. Before this,
+                // a pending call only became a missed call if the
+                // caller sent cancel/hangup or the callee connected
+                // after 30s: if the caller's app died mid-wait (or
+                // its cancel never arrived), the pending call sat in
+                // memory forever and NO missed-call push was ever
+                // sent — the callee saw nothing until they reopened
+                // the app. This task owns the 30s bound: it removes
+                // the pending call ONLY when it is still this exact
+                // call (call_id match), so a callee connect, a
+                // caller cancel, or a newer call replacing this one
+                // all win the race and exactly one path converts it
+                // to a missed call — never two.
+                {
+                    let expiry_state = state.clone();
+                    let expiry_to_user_id = to_user_id.clone();
+                    let expiry_call_id = call_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        let expired = {
+                            let mut pending_calls =
+                                expiry_state.pending_calls.lock().await;
+                            match pending_calls.get(&expiry_to_user_id) {
+                                Some(pc) if pc.call_id == expiry_call_id => {
+                                    pending_calls.remove(&expiry_to_user_id)
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(pc) = expired {
+                            store_missed_call(
+                                &expiry_state,
+                                &expiry_to_user_id,
+                                &pc.from_user_id,
+                                &pc.from_username,
+                                pc.is_video,
+                            )
+                            .await;
+                            tracing::info!(
+                                user_id = %expiry_to_user_id,
+                                call_id = %expiry_call_id,
+                                "pending call expired (30s, no answer) — stored as missed call"
+                            );
+                        }
+                    });
+                }
                 // Fetch the FCM token inside the lock, then DROP the
                 // guard before the network call — the DB MutexGuard
                 // must never be held across an FCM await.
