@@ -30,6 +30,13 @@
 //! sharing them with the chat copy (which the janitor deletes 7 days
 //! after upload). Story media is served by GET /stories/:id/media
 //! and is deleted only when the story expires or is deleted.
+//!
+//! Backup (v0.6.8): story media is on Render's ephemeral disk, so
+//! `create_story` spawns `backup::backup_now` (DB + avatars +
+//! stories.enc) at creation, and the hourly/shutdown backups keep
+//! it fresh. Without this, a redeploy wiped the files while the DB
+//! rows survived and every story showed "Could not load this
+//! story." — that is exactly what happened before 0.6.8.
 
 use crate::{
     db::{self, User},
@@ -384,6 +391,11 @@ pub async fn create_story(
         story_json(&db, &story, &user_id)?
     };
     tracing::info!(story_id = %story_id, kind = %kind, visibility = %visibility, "story created");
+    // v0.6.8: back the new story's media up at once (stories.enc),
+    // so a redeploy minutes later cannot orphan it — same pattern
+    // as register and share-create. Fire-and-forget; never blocks
+    // or fails the response.
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok((StatusCode::CREATED, Json(json!({ "story": created }))))
 }
 

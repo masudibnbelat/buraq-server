@@ -5,16 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Buraq — Live Share</title>
 <style>
-  /* v0.6.6 FULLSCREEN FIX — the before-state (user screenshot,
-     2026-12-02): a camera share showed LIVE but the video was a
-     small narrow portrait strip in the centre of a big black page
-     (.stage capped at 420px wide / 72vh, object-fit: contain, and
-     the header + footer shrank the viewport). The video now fills
-     the whole viewport — full width AND full height, object-fit:
-     cover, no black bars — for portrait camera AND landscape
-     screen video. The header/LIVE badge overlay the video instead
-     of shrinking it. Cropping the edges (cover) is deliberate:
-     the user asked for fill, not letterbox. */
+  /* v0.6.7 LAYOUT CORRECTION — v0.6.6 went too far the other
+     way: object-fit: cover at 100% x 100% stretched/cropped a
+     portrait camera share across a whole wide desktop (user
+     screenshot 2026-12-02 23:41: a hand filling the entire
+     1500px-wide screen). The user did NOT want desktop
+     fullscreen-stretch; he wants MOBILE SIZE — the video shown
+     at the phone's own shape, as large as the viewport allows,
+     with the WHOLE frame visible and nothing cropped or
+     stretched. Rule (pure CSS, the <video> keeps its intrinsic
+     aspect ratio): height = 100vh, width = auto, max-width =
+     100vw. Portrait camera (9:16): full viewport height, narrow
+     width, centred — a tall phone-sized frame on desktop.
+     Landscape screen (16:9): height 100vh would make the width
+     exceed 100vw, so max-width caps it and the height shrinks
+     in proportion — full viewport width, centred vertically.
+     On a phone the same rule gives full width (portrait) or
+     full height (landscape). object-fit: contain is the
+     backstop so no crop is ever possible. The header/LIVE
+     badge + footer overlay the video instead of shrinking it.
+     In true browser fullscreen the same rule applies (100vh =
+     the fullscreen height), so the frame stays phone-sized and
+     centred, never stretched. The OLD bug (pre-0.6.6: stage
+     capped at 420px / 72vh, a tiny strip in a huge black page)
+     is NOT back: the video is always as large as the viewport
+     allows in one dimension. */
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
   body {
@@ -57,10 +72,15 @@
   .stage {
     position: absolute; inset: 0; width: 100%; height: 100%;
     background: #000; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
   }
   video {
-    width: 100%; height: 100%; object-fit: cover; background: #000;
-    display: block;
+    /* v0.6.7: mobile-size, whole frame visible, never cropped
+       or stretched — see the comment at the top of this file. */
+    width: auto; height: 100vh; height: 100dvh;
+    max-width: 100vw; max-height: 100vh; max-height: 100dvh;
+    object-fit: contain; background: #000;
+    display: block; margin: 0 auto;
   }
   .center {
     position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
@@ -143,9 +163,10 @@
   var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
   var disconnectTimer = null;
 
-  // Fullscreen (v0.6.6): the button AND double-tap on the video.
-  // The video already fills the viewport; fullscreen hides the
-  // browser chrome too.
+  // Fullscreen (v0.6.7): the button AND double-tap on the video.
+  // Fullscreen only hides the browser chrome — the video keeps
+  // the same contain rule (phone-sized frame, centred, whole
+  // frame visible), it is NOT stretched to fill a wide screen.
   function toggleFullscreen() {
     try {
       if (document.fullscreenElement) {
