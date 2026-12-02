@@ -201,7 +201,16 @@ impl FcmClient {
     }
 
     /// Send one push. `data` is a string map — the Flutter app reads
-    /// `chat_id` / `type` / `from` from it on notification tap.
+    /// `chat_id` / `type` / `from_user` from it on notification tap.
+    ///
+    /// RESERVED-KEY GUARD (v0.6.9): FCM HTTP v1 rejects the whole
+    /// message (400 INVALID_ARGUMENT, "Invalid data payload key")
+    /// when `message.data` contains a reserved key — `from` is the
+    /// one that bit us (every push failed on 2026-12-02, so offline
+    /// phones were never woken). `from` is renamed to `from_user`
+    /// here, and `message_type` / `collapse_key` / `google.*` /
+    /// `gcm.*` keys are dropped, so no future caller can 400 the
+    /// push again by passing a reserved key.
     pub async fn send_message(
         &self,
         project: &str,
@@ -218,10 +227,7 @@ impl FcmClient {
                 return FcmSend::Failed;
             }
         };
-        let data_map: serde_json::Map<String, serde_json::Value> = data
-            .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-            .collect();
+        let data_map = sanitize_fcm_data(data);
         let payload = serde_json::json!({
             "message": {
                 "token": device_token,
@@ -260,6 +266,78 @@ impl FcmClient {
         }
         tracing::warn!("FCM send failed ({status}): {text}");
         FcmSend::Failed
+    }
+}
+
+/// Build the `message.data` map for an FCM send, with the
+/// reserved-key guard applied (see `send_message`): `from` is
+/// renamed to `from_user`, `message_type` / `collapse_key` /
+/// `google.*` / `gcm.*` keys are dropped. Every value stays a
+/// string, as FCM requires. Pure function so it is unit-testable
+/// without credentials or network.
+fn sanitize_fcm_data(data: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {
+    data.iter()
+        .filter_map(|(k, v)| {
+            let key = if k == "from" {
+                "from_user".to_string()
+            } else if k == "message_type"
+                || k == "collapse_key"
+                || k.starts_with("google.")
+                || k.starts_with("gcm.")
+                || k.starts_with("google_")
+                || k.starts_with("gcm_")
+            {
+                tracing::warn!("FCM: dropping reserved data key '{k}'");
+                return None;
+            } else {
+                k.clone()
+            };
+            Some((key, serde_json::Value::String(v.clone())))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_from_key_is_renamed_not_dropped() {
+        // The exact 2026-12-02 failure: a `from` data key made
+        // FCM reject the whole push with 400 INVALID_ARGUMENT.
+        let data = vec![
+            ("type".to_string(), "message".to_string()),
+            ("from".to_string(), "professor".to_string()),
+            ("chat_id".to_string(), "live-professor".to_string()),
+            ("preview".to_string(), "New message".to_string()),
+        ];
+        let map = sanitize_fcm_data(&data);
+        assert!(!map.contains_key("from"), "reserved key must be gone");
+        assert_eq!(
+            map.get("from_user").and_then(|v| v.as_str()),
+            Some("professor")
+        );
+        assert_eq!(map.get("type").and_then(|v| v.as_str()), Some("message"));
+        assert!(map.values().all(|v| v.is_string()));
+    }
+
+    #[test]
+    fn other_reserved_keys_are_dropped() {
+        let data = vec![
+            ("from".to_string(), "devil".to_string()),
+            ("message_type".to_string(), "x".to_string()),
+            ("collapse_key".to_string(), "x".to_string()),
+            ("google.ttl".to_string(), "x".to_string()),
+            ("gcm.foo".to_string(), "x".to_string()),
+            ("call_id".to_string(), "abc".to_string()),
+        ];
+        let map = sanitize_fcm_data(&data);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("from_user").and_then(|v| v.as_str()),
+            Some("devil")
+        );
+        assert_eq!(map.get("call_id").and_then(|v| v.as_str()), Some("abc"));
     }
 }
 

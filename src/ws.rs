@@ -130,6 +130,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         let db = state.db.lock().await;
         let _ = db::touch_last_active(&db, &user_id);
     }
+    // Presence (v0.6.10): tell every connected socket this user
+    // just came online, so an open chat header flips to "Online"
+    // at once instead of waiting for a poll.
+    {
+        let username = {
+            let db = state.db.lock().await;
+            db::get_user_by_id(&db, &user_id)
+                .ok()
+                .flatten()
+                .map(|u| u.username)
+        };
+        if let Some(username) = username {
+            broadcast_presence(&state, &user_id, &username, true, None).await;
+        }
+    }
     tracing::info!(user_id = %user_id, "websocket connected");
 
     // Deliver anything stored while this user was offline, then delete
@@ -303,6 +318,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         _ = &mut send_task => recv_task.abort(),
         _ = &mut recv_task => send_task.abort(),
     }
+    // Presence (v0.6.10): set by the unregister block below when
+    // THIS socket owned the peers entry — the user just went
+    // offline. Handled after the block (not inside it) because
+    // broadcast_presence locks the peers map too.
+    let mut went_offline = false;
     {
         let mut peers = state.peers.lock().await;
         // Only unregister when this socket still owns the entry:
@@ -317,6 +337,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
             // too — a newer socket for the same user keeps its own.
             let mut last_ping = state.last_ping.lock().await;
             last_ping.remove(&user_id);
+            went_offline = true;
         }
         // v0.6.6 — HOST DIED, END THE SHARE (grace window): if
         // this user was hosting a screen/camera share and their
@@ -342,6 +363,24 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
                         .await;
                 }
             });
+        }
+    }
+    if went_offline {
+        // Presence (v0.6.10): record last-seen now and tell every
+        // connected socket at once, so open chat headers flip to
+        // "Last seen <time>" instead of showing a stale "Online".
+        let (username, last_seen) = {
+            let db = state.db.lock().await;
+            let _ = db::touch_last_seen(&db, &user_id);
+            let username = db::get_user_by_id(&db, &user_id)
+                .ok()
+                .flatten()
+                .map(|u| u.username);
+            let last_seen = db::get_last_seen(&db, &user_id).ok().flatten();
+            (username, last_seen)
+        };
+        if let Some(username) = username {
+            broadcast_presence(&state, &user_id, &username, false, last_seen).await;
         }
     }
     tracing::info!(user_id = %user_id, "websocket disconnected");
@@ -463,7 +502,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                             "chat_id".to_string(),
                             format!("live-{from_username}"),
                         ),
-                        ("from".to_string(), from_username.clone()),
+                        ("from_user".to_string(), from_username.clone()),
                         ("preview".to_string(), "New message".to_string()),
                     ];
                     delivery::try_send_fcm_push(
@@ -501,7 +540,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                         "chat_id".to_string(),
                         format!("live-{from_username}"),
                     ),
-                    ("from".to_string(), from_username.clone()),
+                    ("from_user".to_string(), from_username.clone()),
                     ("preview".to_string(), "New message".to_string()),
                 ];
                 delivery::try_send_fcm_push(
@@ -791,7 +830,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                 };
                 let data = vec![
                     ("type".to_string(), "call".to_string()),
-                    ("from".to_string(), from_username.clone()),
+                    ("from_user".to_string(), from_username.clone()),
                     ("is_video".to_string(), is_video.to_string()),
                     ("call_id".to_string(), call_id.clone()),
                     (
@@ -877,7 +916,7 @@ async fn store_missed_call(
     };
     let data = vec![
         ("type".to_string(), "missed_call".to_string()),
-        ("from".to_string(), caller_username.to_string()),
+        ("from_user".to_string(), caller_username.to_string()),
         ("is_video".to_string(), is_video.to_string()),
         (
             "chat_id".to_string(),
@@ -911,6 +950,51 @@ const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 async fn mark_alive(state: &AppState, user_id: &str) {
     let mut last_ping = state.last_ping.lock().await;
     last_ping.insert(user_id.to_string(), std::time::Instant::now());
+}
+
+/// Presence (v0.6.10): is this user online RIGHT NOW — a socket in
+/// the peers map that has been heard from within STALE_AFTER.
+/// Same freshness rule as delivery, so the chat header and the
+/// delivery path never disagree about a peer.
+pub async fn is_peer_online(state: &AppState, user_id: &str) -> bool {
+    if !state.peers.lock().await.contains_key(user_id) {
+        return false;
+    }
+    let last_ping = state.last_ping.lock().await;
+    match last_ping.get(user_id) {
+        Some(t) => t.elapsed() <= STALE_AFTER,
+        None => false,
+    }
+}
+
+/// Presence (v0.6.10): broadcast one user's online/offline change
+/// to every connected socket, so an open chat header flips at once
+/// instead of waiting for a poll. Best effort — a dead channel is
+/// skipped, never an error. The frame shape is
+/// {"type":"presence","from":"<user-id>","username":"<name>",
+///  "online":bool,"last_seen_at":<unix>|null}.
+async fn broadcast_presence(
+    state: &AppState,
+    user_id: &str,
+    username: &str,
+    online: bool,
+    last_seen_at: Option<i64>,
+) {
+    let frame = json!({
+        "type": "presence",
+        "from": user_id,
+        "username": username,
+        "online": online,
+        "last_seen_at": last_seen_at,
+    })
+    .to_string();
+    let senders: Vec<mpsc::UnboundedSender<String>> = {
+        let peers = state.peers.lock().await;
+        peers.values().map(|(tx, _)| tx.clone()).collect()
+    };
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
 }
 
 /// Try a live delivery to one peer. Returns true only when the frame

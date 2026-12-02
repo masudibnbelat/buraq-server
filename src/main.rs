@@ -166,6 +166,7 @@ async fn main() {
         .route("/users/:username/exists", get(handlers::user_exists))
         .route("/users/:username/public-key", get(handlers::public_key))
         .route("/users/:username/profile", get(handlers::get_profile))
+        .route("/users/:username/presence", get(handlers::get_presence))
         .route("/users/:username/avatar", get(handlers::get_avatar))
         .route("/users/me/display-name", post(handlers::set_display_name))
         .route("/users/me/username", post(handlers::set_username))

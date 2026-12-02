@@ -327,6 +327,42 @@ pub async fn get_profile(
     })))
 }
 
+// ---------------------------------------------------------------------------
+// Presence (v0.6.10): is this user online right now, and when were
+// they last seen? Public like the profile — anyone can read it, so
+// a chat header can show "Online" / "Last seen 11:37 PM".
+// `online` uses the same freshness rule as delivery (socket in the
+// peers map + a frame within 60s); `last_seen_at` is the unix time
+// written when their socket last disconnected (null = never seen).
+// ---------------------------------------------------------------------------
+
+pub async fn get_presence(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(username): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:presence", client_ip(addr)),
+        30,
+        Duration::from_secs(60),
+        "presence lookups",
+    )?;
+    let (user_id, last_seen) = {
+        let db = state.db.lock().await;
+        let user = db::get_user_by_username(&db, &username)?
+            .ok_or_else(|| ApiError::not_found("no such username"))?;
+        let last_seen = db::get_last_seen(&db, &user.id)?;
+        (user.id, last_seen)
+    };
+    let online = crate::ws::is_peer_online(&state, &user_id).await;
+    Ok(Json(json!({
+        "username": username,
+        "online": online,
+        "last_seen_at": last_seen,
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct DisplayNameReq {
     pub display_name: String,
@@ -784,6 +820,19 @@ pub async fn list_my_groups(
 #[derive(Deserialize)]
 pub struct GroupMessageReq {
     pub text: String,
+    // Reply quote (v1.4.30 / server 0.6.10): carried into every
+    // member's envelope, like the text itself. All optional —
+    // old apps send plain text and keep working.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub reply_sender: Option<String>,
+    #[serde(default)]
+    pub reply_mine: Option<bool>,
+    #[serde(default)]
+    pub reply_kind: Option<String>,
+    #[serde(default)]
+    pub reply_id: Option<String>,
 }
 
 pub async fn send_group_message(
@@ -815,16 +864,29 @@ pub async fn send_group_message(
         (sender.username, others)
     };
     // Same envelope shape the client decodes for 1-1 messages.
-    let envelope = STANDARD.encode(
-        json!({
-            "from": sender_username,
-            "kind": "group",
-            "group_id": group_id,
-            "text": text,
-        })
-        .to_string()
-        .as_bytes(),
-    );
+    // Reply quote fields ride along when the sender quoted one.
+    let mut envelope_json = json!({
+        "from": sender_username,
+        "kind": "group",
+        "group_id": group_id,
+        "text": text,
+    });
+    if let Some(reply_to) = &req.reply_to {
+        envelope_json["reply_to"] = json!(reply_to);
+    }
+    if let Some(reply_sender) = &req.reply_sender {
+        envelope_json["reply_sender"] = json!(reply_sender);
+    }
+    if req.reply_mine.unwrap_or(false) {
+        envelope_json["reply_mine"] = json!(true);
+    }
+    if let Some(reply_kind) = &req.reply_kind {
+        envelope_json["reply_kind"] = json!(reply_kind);
+    }
+    if let Some(reply_id) = &req.reply_id {
+        envelope_json["reply_id"] = json!(reply_id);
+    }
+    let envelope = STANDARD.encode(envelope_json.to_string().as_bytes());
     let mut sent_to = 0usize;
     for member_id in &others {
         let envelope_id = uuid::Uuid::new_v4().to_string();

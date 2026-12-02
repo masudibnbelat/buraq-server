@@ -129,6 +129,18 @@ pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
         "UPDATE users SET last_active_at = created_at WHERE last_active_at IS NULL",
         [],
     )?;
+    // Presence column (v0.6.10): last time the user was seen online
+    // (written on WebSocket disconnect). Same ignore-if-exists
+    // pattern; backfill from last_active_at so old accounts show
+    // a fair last-seen instead of nothing.
+    let _ = conn.execute(
+        "ALTER TABLE users ADD COLUMN last_seen_at INTEGER",
+        [],
+    );
+    conn.execute(
+        "UPDATE users SET last_seen_at = last_active_at WHERE last_seen_at IS NULL",
+        [],
+    )?;
     Ok(conn)
 }
 
@@ -140,6 +152,32 @@ pub fn touch_last_active(conn: &Connection, user_id: &str) -> Result<(), rusqlit
         params![chrono::Utc::now().timestamp(), user_id],
     )?;
     Ok(())
+}
+
+/// Presence (v0.6.10): the last time this user was seen ONLINE —
+/// written when their WebSocket disconnects (ws.rs unregister), so
+/// the chat header can show "Last seen 11:37 PM". Unlike
+/// `last_active_at` (any activity, incl. a REST call), this is
+/// strictly about the live socket: while connected the user is
+/// online and this column is stale by design — callers must check
+/// the in-memory peers map first (handlers::get_presence does).
+pub fn touch_last_seen(conn: &Connection, user_id: &str) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE users SET last_seen_at = ?1 WHERE id = ?2",
+        params![chrono::Utc::now().timestamp(), user_id],
+    )?;
+    Ok(())
+}
+
+/// Last-seen unix timestamp for a user id, if ever recorded.
+pub fn get_last_seen(conn: &Connection, user_id: &str) -> Result<Option<i64>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT last_seen_at FROM users WHERE id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|v| v.flatten())
 }
 
 /// Delete users inactive for 30+ days, cascading to everything they
