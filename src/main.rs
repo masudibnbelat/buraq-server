@@ -26,6 +26,7 @@ mod share;
 mod state;
 mod stories;
 mod userform;
+mod web_share;
 mod ws;
 
 use axum::{
@@ -79,6 +80,7 @@ async fn main() {
         media_dir: config.media_dir.clone(),
         fcm: Arc::new(fcm::FcmClient::new()),
         pending_calls: Arc::new(Mutex::new(HashMap::new())),
+        share_viewers: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older
@@ -188,6 +190,13 @@ async fn main() {
         .route("/share/create", post(share::create_share))
         .route("/share/join", post(share::join_share))
         .route("/share/revoke", post(share::revoke_share))
+        // Browser viewer (v0.6.5): GET /share/:roomId serves the
+        // watch page, /share/info validates the link, /share/ws is
+        // the anonymous signalling socket. No login needed — the
+        // password in the link is the credential.
+        .route("/share/:roomId", get(web_share::share_page))
+        .route("/share/info", get(web_share::share_info))
+        .route("/share/ws", get(web_share::share_ws_handler))
         .route("/recovery/secret/set", post(recovery::set_secret))
         .route("/recovery/secret/confirm", post(recovery::confirm_secret))
         .route("/ws", get(ws::ws_handler))

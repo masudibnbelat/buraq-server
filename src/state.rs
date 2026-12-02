@@ -84,6 +84,15 @@ pub struct AppState {
     /// signal frame; on expiry (or cancel/hangup) it becomes a
     /// missed call instead of vanishing silently.
     pub pending_calls: Arc<Mutex<HashMap<String, PendingCall>>>,
+    /// Browser share viewers (v0.6.5): room_id -> (channel that
+    /// feeds their /share/ws socket, connection id). A browser tab
+    /// has no Buraq account and no /ws token, so it cannot be in
+    /// `peers` — the host app addresses it as the pseudo-user
+    /// "web-viewer" and ws.rs forwards those frames here instead
+    /// of resolving a username. One viewer per room at a time
+    /// (a new tab replaces the old one); unregister only removes
+    /// the entry when it still belongs to THIS socket.
+    pub share_viewers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
 }
 
 /// A call offer waiting for an offline callee (v0.6.0 push-to-ring).

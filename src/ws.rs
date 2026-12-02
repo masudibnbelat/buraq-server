@@ -551,12 +551,6 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                 .get("to")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ApiError::bad_request("frame needs \"to\""))?;
-            let to_user_id = {
-                let db = state.db.lock().await;
-                db::get_user_by_username(&db, to_username)?
-                    .map(|u| u.id)
-                    .ok_or_else(|| ApiError::not_found("no such username"))?
-            };
             // v1.1.26: the relayed frame carries `from_username`
             // (looked up from the DB, never trusted from the
             // client) so the callee never depends on the payload's
@@ -568,6 +562,37 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     .flatten()
                     .map(|u| u.username)
                     .unwrap_or_default()
+            };
+            // BROWSER SHARE VIEWER (v0.6.5): the host app addresses
+            // a browser tab as the pseudo-user "web-viewer" — there
+            // is no such account, so the username lookup below
+            // would 404 and the offer/ICE would die. Forward the
+            // frame to the tab watching this room instead (see
+            // web_share.rs). The room id is inside the payload.
+            if to_username == "web-viewer" {
+                let room_id = value
+                    .get("payload")
+                    .and_then(|p| p.get("room_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let frame = json!({
+                    "type": "signal",
+                    "from": from_user_id,
+                    "from_username": from_username,
+                    "payload": value.get("payload").cloned().unwrap_or(json!({})),
+                })
+                .to_string();
+                let viewers = state.share_viewers.lock().await;
+                if let Some((tx, _)) = viewers.get(room_id) {
+                    let _ = tx.send(frame);
+                }
+                return Ok(());
+            }
+            let to_user_id = {
+                let db = state.db.lock().await;
+                db::get_user_by_username(&db, to_username)?
+                    .map(|u| u.id)
+                    .ok_or_else(|| ApiError::not_found("no such username"))?
             };
             let signal_kind = value
                 .get("payload")

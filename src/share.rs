@@ -134,6 +134,13 @@ pub async fn create_share(
     )?;
     db::touch_last_active(&db, &host_user_id)?;
     tracing::info!(room_id = %room_id, kind = %kind, "share session created");
+    // DB BACKUP (v0.6.4): the share session lives in signal.db, and
+    // the DB is backed up on register / hourly / shutdown only — a
+    // session created after the last backup was LOST on any Render
+    // restart/redeploy, so the link 404'd as "invalid or expired"
+    // even though the TTL is 10 years. Back up at once, like
+    // register does (fire-and-forget; never blocks the response).
+    tokio::spawn(crate::backup::backup_now(state.clone()));
     Ok(Json(json!({
         "room_id": room_id,
         "password": password,

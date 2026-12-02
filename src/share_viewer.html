@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Buraq — Live Share</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #111214; color: #fff;
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    display: flex; flex-direction: column; min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 18px;
+  }
+  .logo {
+    width: 34px; height: 34px; border-radius: 50%;
+    background: #2C6BED; color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 20px; flex: none;
+  }
+  header h1 { font-size: 19px; font-weight: 700; letter-spacing: .2px; }
+  header .kind { color: #9aa0a6; font-size: 14px; margin-left: 2px; }
+  .spacer { flex: 1; }
+  .badge {
+    background: #e02424; color: #fff; font-size: 12px; font-weight: 700;
+    letter-spacing: 1px; padding: 5px 10px; border-radius: 999px;
+    display: none;
+  }
+  .badge.on { display: inline-block; }
+  main {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 0 16px 16px; min-height: 0;
+  }
+  .stage {
+    position: relative; width: 100%; max-width: 960px;
+    aspect-ratio: 16 / 9; max-height: 72vh;
+    background: #000; border-radius: 18px; overflow: hidden;
+  }
+  .stage.tall { aspect-ratio: 9 / 16; max-width: 420px; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .center {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 12px;
+    text-align: center; padding: 24px; color: #cfd3d8;
+  }
+  .center .big { font-size: 17px; font-weight: 600; color: #fff; }
+  .center .small { font-size: 14px; color: #9aa0a6; max-width: 420px; line-height: 1.5; }
+  .spin {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 3px solid #2C6BED; border-top-color: transparent;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  button {
+    background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
+    padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: #1f56c4; }
+  footer {
+    padding: 0 18px 18px; text-align: center;
+    color: #9aa0a6; font-size: 13px;
+  }
+  footer b { color: #cfd3d8; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">b</div>
+  <h1>Buraq</h1>
+  <span class="kind" id="kindLabel">Live share</span>
+  <div class="spacer"></div>
+  <span class="badge" id="liveBadge">● LIVE</span>
+</header>
+<main>
+  <div class="stage" id="stage">
+    <video id="video" autoplay muted playsinline></video>
+    <div class="center" id="center">
+      <div class="spin" id="spinner"></div>
+      <div class="big" id="centerTitle">Connecting…</div>
+      <div class="small" id="centerText">Joining the live share.</div>
+    </div>
+  </div>
+</main>
+<footer id="footer">Shared live on Buraq — no app needed to watch.</footer>
+
+<script>
+(function () {
+  "use strict";
+  var parts = window.location.pathname.split("/").filter(Boolean);
+  var room = parts.length ? decodeURIComponent(parts[parts.length - 1]) : "";
+  var qs = new URLSearchParams(window.location.search);
+  var pwd = qs.get("p") || qs.get("pwd") || "";
+  var video = document.getElementById("video");
+  var center = document.getElementById("center");
+  var spinner = document.getElementById("spinner");
+  var centerTitle = document.getElementById("centerTitle");
+  var centerText = document.getElementById("centerText");
+  var liveBadge = document.getElementById("liveBadge");
+  var kindLabel = document.getElementById("kindLabel");
+  var footer = document.getElementById("footer");
+  var stage = document.getElementById("stage");
+
+  var ICE_SERVERS = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
+    { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
+    { urls: "turns:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
+    { urls: "turn:openrelay.metered.ca:80?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
+    { urls: "turn:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
+  ];
+
+  var pc = null, ws = null, pendingIce = [], remoteDescSet = false;
+  var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
+
+  function showState(title, text, spin) {
+    center.style.display = "flex";
+    centerTitle.textContent = title;
+    centerText.textContent = text || "";
+    spinner.style.display = spin ? "block" : "none";
+    liveBadge.classList.remove("on");
+  }
+  function showVideo() {
+    center.style.display = "none";
+    liveBadge.classList.add("on");
+  }
+  function showEnded(title, text) {
+    if (ended) return;
+    ended = true;
+    if (watchTimer) clearTimeout(watchTimer);
+    if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+    video.srcObject = null;
+    showState(title, text, false);
+    var btn = document.createElement("button");
+    btn.textContent = "Try again";
+    btn.onclick = function () { window.location.reload(); };
+    center.appendChild(btn);
+  }
+
+  function wsUrl() {
+    var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+    return proto + window.location.host + "/share/ws?room=" +
+      encodeURIComponent(room) + "&pwd=" + encodeURIComponent(pwd);
+  }
+  function sendSignal(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "signal", payload: payload }));
+    }
+  }
+  function flushIce() {
+    if (!pc || !pendingIce.length) return;
+    var queued = pendingIce.splice(0);
+    queued.forEach(function (c) {
+      pc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {});
+    });
+  }
+
+  async function handleOffer(sdp) {
+    offerSeen = true;
+    if (!pc) return;
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      remoteDescSet = true;
+      flushIce();
+      var answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal({ kind: "share-answer", room_id: room, sdp: answer });
+    } catch (e) {
+      showEnded("Could not join the share.", "Please ask the sharer to send a fresh link.");
+    }
+  }
+
+  function connect() {
+    pc = new RTCPeerConnection({
+      iceServers: ICE_SERVERS,
+      iceTransportPolicy: "all",
+      sdpSemantics: "unified-plan"
+    });
+    // Receive-only: this tab never sends audio or video.
+    try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
+    pc.onicecandidate = function (ev) {
+      if (ev.candidate) {
+        sendSignal({
+          kind: "share-ice", room_id: room,
+          candidate: ev.candidate.toJSON()
+        });
+      }
+    };
+    pc.ontrack = function (ev) {
+      if (ev.streams && ev.streams[0]) {
+        trackSeen = true;
+        if (watchTimer) clearTimeout(watchTimer);
+        video.srcObject = ev.streams[0];
+        video.play().catch(function () {});
+        showVideo();
+      }
+    };
+    pc.onconnectionstatechange = function () {
+      if (pc && pc.connectionState === "failed" && !trackSeen) {
+        showEnded("Connection failed.", "Check your connection and try again.");
+      }
+    };
+
+    ws = new WebSocket(wsUrl());
+    ws.onopen = function () {
+      // The server forwards a share-join to the host app as soon as
+      // this socket opens, so the host offers without this tab
+      // having to say anything. No join frame is sent from here:
+      // a second join would make the host offer twice.
+      showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
+      watchTimer = setTimeout(function () {
+        if (!trackSeen) showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+      }, 30000);
+    };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === "error") {
+        showEnded("Could not join the share.", msg.message || "The link may have ended.");
+        return;
+      }
+      if (msg.type !== "signal" || !msg.payload) return;
+      var p = msg.payload;
+      if (p.room_id && p.room_id !== room) return;
+      if (p.kind === "share-offer" && p.sdp) handleOffer(p.sdp);
+      else if (p.kind === "share-ice" && p.candidate) {
+        if (!pc) return;
+        if (!remoteDescSet) { pendingIce.push(p.candidate); return; }
+        pc.addIceCandidate(new RTCIceCandidate(p.candidate)).catch(function () {});
+      } else if (p.kind === "share-bye") {
+        showEnded("Share ended.", "The sharer stopped sharing.");
+      }
+    };
+    ws.onclose = function () {
+      if (!ended && !trackSeen) {
+        showEnded("Connection lost.", "The share ended or the connection dropped.");
+      } else if (!ended) {
+        showEnded("Share ended.", "The sharer stopped sharing.");
+      }
+    };
+    ws.onerror = function () {
+      if (!offerSeen && !trackSeen && !ended) {
+        showEnded("Could not reach the share.", "Check your connection and try again.");
+      }
+    };
+  }
+
+  if (!room || !pwd) {
+    showEnded("This share link is incomplete.", "Open the full link the sharer sent you.");
+    return;
+  }
+  // Validate the link (and learn screen vs camera + host name)
+  // before opening the signalling socket.
+  fetch("/share/info?room=" + encodeURIComponent(room) +
+        "&pwd=" + encodeURIComponent(pwd))
+    .then(function (r) {
+      if (!r.ok) throw new Error("invalid");
+      return r.json();
+    })
+    .then(function (info) {
+      var isCamera = info.kind === "camera";
+      kindLabel.textContent = isCamera ? "Camera share" : "Screen share";
+      if (isCamera) stage.classList.add("tall");
+      footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
+        "</b> is sharing their " + (isCamera ? "camera" : "screen") +
+        " live — video only, no audio.";
+      connect();
+    })
+    .catch(function () {
+      showEnded("This share link is invalid or has ended.",
+        "The sharer may have stopped sharing. Ask them for a fresh link.");
+    });
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+})();
+</script>
+</body>
+</html>
