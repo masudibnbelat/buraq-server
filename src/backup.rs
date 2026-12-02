@@ -49,6 +49,20 @@
 //! story post + hourly + shutdown, exactly like avatars. Stories
 //! whose media was ALREADY wiped before 0.6.8 was deployed cannot
 //! be recovered — their bytes were never backed up anywhere.
+//!
+//! v0.6.14 fixes, from the 2026-12-02 Render logs:
+//!   * Story restore failed every boot with "backup file too short
+//!     (no nonce)" — NOT a corrupt file: the GitHub Contents API
+//!     omits `content` for files over 1 MB, and `stories.enc` had
+//!     grown to 3.2 MB. Downloads now fall back to `download_url`
+//!     when the decoded bytes don't match the `size` field.
+//!   * Avatar backup failed with HTTP 409 (stale sha) — several
+//!     `backup_now` runs (handlers, hourly janitor, shutdown) raced
+//!     each other. Uploads are now serialized behind one async
+//!     mutex, and a 409 re-fetches the sha and retries once.
+//!   * A genuinely corrupt remote file is repaired on the next
+//!     backup (replaced with a valid empty encrypted archive) so
+//!     restore stops failing every boot.
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -188,6 +202,18 @@ fn client() -> Result<reqwest::Client, String> {
 
 /// GET a backup file from GitHub. Ok(None) = no backup exists yet
 /// (404). Returns (sha, encrypted bytes) when it exists.
+///
+/// v0.6.14 — LARGE-FILE FIX: the GitHub Contents API returns the
+/// `content` field ONLY for files up to 1 MB. For larger files the
+/// field is EMPTY and the raw bytes must be fetched from
+/// `download_url` instead. `stories.enc` grew past 1 MB (the log
+/// showed a 3,187,777-byte story backup), so `download_backup`
+/// decoded an empty string into 0 bytes and every boot restore
+/// failed with "backup file too short (no nonce)" — while the file
+/// on GitHub was a perfectly valid encrypted backup. The DB
+/// (270 KB) and avatars (149 KB) are under 1 MB, which is why only
+/// stories ever hit this. We now compare the decoded length against
+/// the `size` field and fall back to `download_url` on any mismatch.
 async fn download_backup(
     cfg: &BackupConfig,
     path: &str,
@@ -213,15 +239,53 @@ async fn download_backup(
         .await
         .map_err(|e| format!("GitHub backup response was not JSON: {e}"))?;
     let sha = body["sha"].as_str().unwrap_or_default().to_string();
+    let size = body["size"].as_u64().unwrap_or(0);
     let content_b64 = body["content"]
         .as_str()
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>();
-    let bytes = STANDARD
+    let mut bytes = STANDARD
         .decode(content_b64)
         .map_err(|e| format!("GitHub backup content was not base64: {e}"))?;
+    if bytes.len() as u64 != size {
+        // Content truncated or omitted (files > 1 MB) — fetch the
+        // raw bytes from download_url instead. The repo is private,
+        // so the token goes on the first request; reqwest drops the
+        // Authorization header on the cross-host redirect to the
+        // signed media URL, which needs no auth.
+        let Some(url) = body["download_url"].as_str() else {
+            return Err(format!(
+                "GitHub backup content was truncated (got {} of {size} bytes) and no download_url was provided",
+                bytes.len()
+            ));
+        };
+        let raw = client()?
+            .get(url)
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .header("Accept", "application/octet-stream")
+            .send()
+            .await
+            .map_err(|e| format!("GitHub backup raw download failed: {e}"))?;
+        if !raw.status().is_success() {
+            return Err(format!(
+                "GitHub backup raw download failed: HTTP {}",
+                raw.status()
+            ));
+        }
+        bytes = raw
+            .bytes()
+            .await
+            .map_err(|e| format!("GitHub backup raw download failed: {e}"))?
+            .to_vec();
+        if bytes.len() as u64 != size {
+            return Err(format!(
+                "GitHub backup download was truncated (got {} of {size} bytes)",
+                bytes.len()
+            ));
+        }
+    }
     Ok(Some((sha, bytes)))
 }
 
@@ -256,7 +320,99 @@ async fn upload_backup(
     Ok(())
 }
 
-/// How many users are in the DB file at `path`, WITHOUT creating
+/// PUT an encrypted backup to GitHub, retrying ONCE on a 409
+/// Conflict with a freshly fetched sha (v0.6.14).
+///
+/// WHY: `backup_now` is spawned concurrently from many places
+/// (register / story post / share create / userform handlers, the
+/// hourly janitor task, and the shutdown backup). Two runs used to
+/// interleave — both fetched the same sha, the first PUT won, the
+/// second PUT failed with HTTP 409 "is at <sha> but expected
+/// <old sha>". The global lock below serializes runs, and this
+/// retry covers any sha that still goes stale between the fetch
+/// and the PUT.
+async fn upload_backup_with_retry(
+    cfg: &BackupConfig,
+    path: &str,
+    encrypted: &[u8],
+) -> Result<(), String> {
+    let mut sha = match download_backup(cfg, path).await {
+        Ok(Some((sha, _))) => Some(sha),
+        Ok(None) => None,
+        Err(e) => {
+            return Err(format!(
+                "GitHub backup upload failed — could not read the current backup: {e}"
+            ));
+        }
+    };
+    for attempt in 0..2 {
+        match upload_backup(cfg, path, encrypted, sha.as_deref()).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.contains("409") && attempt == 0 => {
+                tracing::warn!(
+                    path,
+                    "Backup upload hit a 409 Conflict (stale sha) — re-fetching the sha and retrying once."
+                );
+                sha = match download_backup(cfg, path).await {
+                    Ok(Some((sha, _))) => Some(sha),
+                    Ok(None) => None,
+                    Err(e) => {
+                        return Err(format!(
+                            "GitHub backup upload failed — could not re-read the current backup: {e}"
+                        ));
+                    }
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("GitHub backup upload failed: 409 Conflict even after retry".to_string())
+}
+
+/// One backup upload runs at a time (v0.6.14). `backup_now` is
+/// spawned from handlers, the hourly janitor and the shutdown
+/// backup — without this lock two runs interleave their
+/// fetch-sha → PUT sequences and one of them 409s. The lock is
+/// held for the whole `backup_now` call; a waiting caller simply
+/// runs after, with a fresh sha. Never held while holding the DB
+/// lock (the DB is checkpointed + read before any upload), so no
+/// lock ordering hazard exists.
+static BACKUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// If the remote backup at `path` exists but cannot be decrypted
+/// (corrupt / truncated — e.g. a failed upload), replace it with a
+/// valid empty encrypted archive so boot restore stops failing
+/// every deploy. A VALID remote file is NEVER touched — only an
+/// undecryptable one is repaired, and its contents were already
+/// unrecoverable. Called from `backup_now` when the local dir is
+/// empty (nothing to upload), so a good backup is never replaced
+/// by an empty one while local files exist.
+async fn maybe_repair_remote_backup(cfg: &BackupConfig, path: &str) {
+    let bytes = match download_backup(cfg, path).await {
+        Ok(Some((_, bytes))) => bytes,
+        Ok(None) => return, // No remote file — nothing to repair.
+        Err(e) => {
+            tracing::warn!(error = %e, path, "Could not check the remote backup for repair.");
+            return;
+        }
+    };
+    if decrypt(&cfg.key, &bytes).is_ok() {
+        return; // Valid backup — leave it alone.
+    }
+    tracing::warn!(
+        path,
+        "Remote backup is corrupt/unreadable — replacing it with a valid empty backup so restore stops failing."
+    );
+    let empty = encrypt(&cfg.key, &[]);
+    match upload_backup_with_retry(cfg, path, &empty).await {
+        Ok(()) => {
+            tracing::info!(path, "Corrupt remote backup replaced with a valid empty backup.");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, path, "Could not repair the corrupt remote backup.");
+        }
+    }
+}
 /// tables or the file. None = file missing / unreadable / no users
 /// table — treated as "empty" by the restore check.
 fn count_users_in_file(path: &str) -> Option<i64> {
@@ -386,7 +542,11 @@ async fn maybe_restore_stories(config: &Config, cfg: &BackupConfig) {
     let plain = match decrypt(&cfg.key, &downloaded) {
         Ok(p) => p,
         Err(e) => {
-            tracing::error!(error = %e, "Story backup restore failed — story media stays as it is.");
+            // Tolerate a bad file: log, keep the local stories dir
+            // as it is, and let the next backup repair/replace the
+            // remote file (see maybe_repair_remote_backup) instead
+            // of failing every boot.
+            tracing::error!(error = %e, "Story backup restore failed — story media stays as it is. The next backup will repair or replace the remote file.");
             return;
         }
     };
@@ -481,6 +641,10 @@ pub async fn backup_now(state: AppState) {
     let Some(cfg) = BackupConfig::from_env() else {
         return;
     };
+    // v0.6.14: serialize whole backup runs (see BACKUP_LOCK) so
+    // two concurrent runs can never interleave fetch-sha → PUT
+    // and 409 each other.
+    let _guard = BACKUP_LOCK.lock().await;
     let db_bytes = {
         let db = state.db.lock().await;
         // Flush WAL into the main file so the bytes we read are whole.
@@ -491,16 +655,7 @@ pub async fn backup_now(state: AppState) {
         }
     };
     let encrypted = encrypt(&cfg.key, &db_bytes);
-    // Fetch the current sha so the PUT updates instead of 409-ing.
-    let sha = match download_backup(&cfg, BACKUP_PATH).await {
-        Ok(Some((sha, _))) => Some(sha),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(error = %e, "DB backup failed — could not read the current backup.");
-            return;
-        }
-    };
-    match upload_backup(&cfg, BACKUP_PATH, &encrypted, sha.as_deref()).await {
+    match upload_backup_with_retry(&cfg, BACKUP_PATH, &encrypted).await {
         Ok(()) => {
             tracing::info!(bytes = db_bytes.len(), "Database backed up to GitHub.");
         }
@@ -512,17 +667,13 @@ pub async fn backup_now(state: AppState) {
     // `avatars.enc`. Skip when there are no avatar files at all.
     // A failure only logs — the DB backup above already succeeded.
     let packed = pack_flat_dir(&state.config.media_dir.join("avatars"));
-    if !packed.is_empty() {
+    if packed.is_empty() {
+        // Nothing local to upload — but a corrupt remote file
+        // would fail restore every boot, so repair it if needed.
+        maybe_repair_remote_backup(&cfg, AVATARS_PATH).await;
+    } else {
         let encrypted = encrypt(&cfg.key, &packed);
-        let sha = match download_backup(&cfg, AVATARS_PATH).await {
-            Ok(Some((sha, _))) => Some(sha),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::error!(error = %e, "Avatar backup failed — could not read the current backup.");
-                return;
-            }
-        };
-        match upload_backup(&cfg, AVATARS_PATH, &encrypted, sha.as_deref()).await {
+        match upload_backup_with_retry(&cfg, AVATARS_PATH, &encrypted).await {
             Ok(()) => {
                 tracing::info!(bytes = packed.len(), "Avatars backed up to GitHub.");
             }
@@ -538,18 +689,13 @@ pub async fn backup_now(state: AppState) {
     // by the janitor, so the next backup naturally drops them.
     let packed = pack_flat_dir(&state.config.media_dir.join("stories"));
     if packed.is_empty() {
+        // Nothing local to upload — but a corrupt remote file
+        // would fail restore every boot, so repair it if needed.
+        maybe_repair_remote_backup(&cfg, STORIES_PATH).await;
         return;
     }
     let encrypted = encrypt(&cfg.key, &packed);
-    let sha = match download_backup(&cfg, STORIES_PATH).await {
-        Ok(Some((sha, _))) => Some(sha),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(error = %e, "Story backup failed — could not read the current backup.");
-            return;
-        }
-    };
-    match upload_backup(&cfg, STORIES_PATH, &encrypted, sha.as_deref()).await {
+    match upload_backup_with_retry(&cfg, STORIES_PATH, &encrypted).await {
         Ok(()) => {
             tracing::info!(bytes = packed.len(), "Story media backed up to GitHub.");
         }
