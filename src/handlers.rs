@@ -433,9 +433,11 @@ pub async fn set_username(
     Ok(Json(json!({ "username": new_username })))
 }
 
-/// Avatar uploads are small on purpose: a square-ish JPEG/PNG up to
-/// 512 KB, stored at <MEDIA_DIR>/avatars/<user_id>.jpg|.png and served
-/// publicly. The client should crop/resize before uploading.
+/// Avatar uploads are small on purpose: a square-ish JPEG/PNG/WebP
+/// up to 512 KB, stored at <MEDIA_DIR>/avatars/<user_id>.jpg|.png|
+/// .webp and served publicly. The client should crop/resize before
+/// uploading. WebP accepted since 0.6.15 (the app sends WebP first
+/// since 1.6.5, with a JPEG fallback for older servers).
 pub const AVATAR_MAX_BYTES: usize = 512 * 1024;
 
 pub async fn upload_avatar(
@@ -470,9 +472,12 @@ pub async fn upload_avatar(
     let ext = match content_type {
         "image/jpeg" => "jpg",
         "image/png" => "png",
+        // v0.6.15: WebP avatars — the app sends WebP first since
+        // 1.6.5. Extension "webp", stored as <user_id>.webp.
+        "image/webp" => "webp",
         _ => {
             return Err(ApiError::bad_request(
-                "avatar must be image/jpeg or image/png",
+                "avatar must be image/jpeg, image/png or image/webp",
             ))
         }
     };
@@ -487,8 +492,21 @@ pub async fn upload_avatar(
         && body[1] == 0x50
         && body[2] == 0x4E
         && body[3] == 0x47;
-    if (ext == "jpg" && !is_jpeg) || (ext == "png" && !is_png) {
-        return Err(ApiError::bad_request("not a JPEG or PNG image"));
+    // WebP: RIFF....WEBP (12 bytes: "RIFF" + size + "WEBP").
+    let is_webp = body.len() >= 12
+        && body[0] == b'R'
+        && body[1] == b'I'
+        && body[2] == b'F'
+        && body[3] == b'F'
+        && body[8] == b'W'
+        && body[9] == b'E'
+        && body[10] == b'B'
+        && body[11] == b'P';
+    if (ext == "jpg" && !is_jpeg)
+        || (ext == "png" && !is_png)
+        || (ext == "webp" && !is_webp)
+    {
+        return Err(ApiError::bad_request("not a JPEG, PNG or WebP image"));
     }
     let dir = state.media_dir.join("avatars");
     std::fs::create_dir_all(&dir)
@@ -497,6 +515,15 @@ pub async fn upload_avatar(
     let rel_path = format!("avatars/{file_name}");
     std::fs::write(dir.join(&file_name), &body)
         .map_err(|_| ApiError::internal("could not save avatar"))?;
+    // A re-upload in a different format leaves the old file
+    // behind (<user_id>.jpg next to the new <user_id>.webp) —
+    // remove the other extensions so no orphan avatar is kept
+    // on disk (or resurrected by a backup restore).
+    for old_ext in ["jpg", "png", "webp"] {
+        if old_ext != ext {
+            let _ = std::fs::remove_file(dir.join(format!("{user_id}.{old_ext}")));
+        }
+    }
     let db = state.db.lock().await;
     db::set_avatar_path(&db, &user_id, &rel_path)?;
     db::touch_last_active(&db, &user_id)?;
@@ -554,7 +581,11 @@ pub async fn get_avatar(
             .avatar_path
             .clone()
             .ok_or_else(|| ApiError::not_found("no avatar"))?;
-        let ct = if rel.ends_with(".png") {
+        // v0.6.15: WebP avatars are served as image/webp — the
+        // old fallthrough returned image/jpeg for a .webp file.
+        let ct = if rel.ends_with(".webp") {
+            "image/webp"
+        } else if rel.ends_with(".png") {
             "image/png"
         } else {
             "image/jpeg"
