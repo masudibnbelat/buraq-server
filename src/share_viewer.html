@@ -647,6 +647,28 @@
     scheduleRejoin();
   }
 
+  // DIAG (mic bug, fourth round): direction of the m=audio
+  // section of an SDP object ({sdp, type}) — sendonly /
+  // sendrecv / recvonly / inactive, or none. Console tag:
+  // TABUT-SHARE.
+  function audioDir(sdp) {
+    if (!sdp || !sdp.sdp) return "none";
+    var lines = sdp.sdp.split(/\r?\n/);
+    var inAudio = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line.indexOf("m=") === 0) {
+        if (inAudio) break;
+        inAudio = line.indexOf("m=audio") === 0;
+        continue;
+      }
+      if (!inAudio) continue;
+      if (line === "a=sendonly" || line === "a=sendrecv" ||
+          line === "a=recvonly" || line === "a=inactive") return line.slice(2);
+    }
+    return inAudio ? "sendrecv" : "none";
+  }
+
   async function handleOffer(sdp) {
     offerSeen = true;
     if (!pc) return;
@@ -654,9 +676,25 @@
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
       remoteDescSet = true;
       flushIce();
+      // DIAG (mic bug, fourth round): direction of the offer
+      // actually applied, and of the answer sent back.
+      console.log("TABUT-SHARE offer applied audio=" + audioDir(sdp));
       var answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       sendSignal({ kind: "share-answer", room_id: room, sdp: answer });
+      console.log("TABUT-SHARE answer sent audio=" + audioDir(answer));
+      // DIAG: one-shot RTP check 3 s later — proves whether
+      // audio bytes arrive at all.
+      setTimeout(function () {
+        if (!pc || ended) return;
+        pc.getStats().then(function (stats) {
+          var bytes = null;
+          stats.forEach(function (r) {
+            if (r.type === "inbound-rtp" && r.kind === "audio") bytes = r.bytesReceived;
+          });
+          console.log("TABUT-SHARE audio RTP received bytes=" + bytes);
+        }).catch(function () {});
+      }, 3000);
       // v1.0.7 — re-join with my camera/mic on: the host's
       // offer has no m-line for my tracks, so re-offer after
       // the answer to get them negotiated (same as the
@@ -737,6 +775,10 @@
         // video. Video behaviour is unchanged.
         if (ev.track && ev.track.kind === "audio") {
           audio.srcObject = ev.streams[0];
+          // DIAG (mic bug, fourth round): proves the remote
+          // audio track arrived and whether the element is
+          // actually playing it.
+          console.log("TABUT-SHARE remote audio track arrived, element paused=" + audio.paused);
           if (isMic) showAudio();
           // v1.0.6: tryPlayAudio shows the tap-to-listen button
           // for every kind when the browser blocks autoplay.
