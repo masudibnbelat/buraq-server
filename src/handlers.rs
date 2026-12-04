@@ -29,6 +29,11 @@
 //! 1-1 envelope shape, so the client's decoder works unchanged.
 //! Group text is still never logged and never stored as plain text —
 //! only inside the base64 envelope, which is deleted on delivery.
+//! Group-event sentences are the second exception: each group
+//! mutation handler composes one short sentence from the actor
+//! username + the change (never message content) and fans it out
+//! as a kind "group-event" envelope — the app renders it as a
+//! system row. Same envelope-only storage, deleted on delivery.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crate::{
@@ -1092,6 +1097,59 @@ async fn fan_out_group_meta(
     }
 }
 
+/// Fan a kind "group-event" envelope out to `recipients` — a
+/// WhatsApp-style system row for a group change (rename, photo,
+/// nickname, add, remove, leave, join). The server composes the
+/// sentence, so every member sees the identical text. Unlike the
+/// meta fan-out, the ACTOR is included: their phone needs the
+/// row in its own inbox too (it only made an HTTP call — no
+/// envelope would ever reach it otherwise). Same live-or-stored
+/// delivery as a group message, so an offline member picks the
+/// event up on reconnect; the phone persists the row in its
+/// local history, like the accept / decline rows.
+async fn fan_out_group_event(
+    state: &AppState,
+    group_id: &str,
+    actor_id: &str,
+    actor_username: &str,
+    recipients: &[String],
+    event_text: &str,
+) {
+    let envelope = STANDARD.encode(
+        json!({
+            "from": actor_username,
+            "kind": "group-event",
+            "group_id": group_id,
+            "text": event_text,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    for member_id in recipients {
+        let envelope_id = uuid::Uuid::new_v4().to_string();
+        // Same live frame ws.rs sends for 1-1 messages.
+        let frame = json!({
+            "type": "message",
+            "from": actor_id,
+            "envelope": envelope,
+            "id": envelope_id,
+        })
+        .to_string();
+        let online = {
+            let peers = state.peers.lock().await;
+            match peers.get(member_id) {
+                Some((tx, _)) => tx.send(frame).is_ok(),
+                None => false,
+            }
+        };
+        if !online {
+            // Offline: stored, delivered (then deleted) on next connect.
+            let db = state.db.lock().await;
+            let _ = db::store_envelope(&db, &envelope_id, member_id, actor_id, &envelope);
+        }
+    }
+}
+
 /// Fresh group row after a mutation, or 404 when the group vanished.
 fn fresh_group(
     db: &tokio::sync::MutexGuard<'_, rusqlite::Connection>,
@@ -1138,6 +1196,15 @@ pub async fn rename_group(
         &member_ids,
     )
     .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} changed the group name to {name}"),
+    )
+    .await;
     Ok(Json(group_json(&fresh)))
 }
 
@@ -1181,6 +1248,15 @@ pub async fn add_group_member(
         &user_id,
         &actor_username,
         &member_ids,
+    )
+    .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} added @{uname}"),
     )
     .await;
     Ok(Json(group_json(&fresh)))
@@ -1242,6 +1318,15 @@ pub async fn remove_group_member(
         &recipients,
     )
     .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &recipients,
+        &format!("@{actor_username} removed @{uname}"),
+    )
+    .await;
     Ok(Json(group_json(&fresh)))
 }
 
@@ -1270,6 +1355,15 @@ pub async fn leave_group(
         &user_id,
         &actor_username,
         &member_ids,
+    )
+    .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} left the group"),
     )
     .await;
     Ok(Json(json!({ "group_id": group_id, "left": true })))
@@ -1327,6 +1421,20 @@ pub async fn set_group_nickname(
         &user_id,
         &actor_username,
         &member_ids,
+    )
+    .await;
+    let event_text = if nickname.is_empty() {
+        format!("@{actor_username} removed @{uname}'s nickname")
+    } else {
+        format!("@{actor_username} set @{uname}'s nickname to {nickname}")
+    };
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &event_text,
     )
     .await;
     Ok(Json(group_json(&fresh)))
@@ -1445,6 +1553,15 @@ pub async fn upload_group_photo(
         &member_ids,
     )
     .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} changed the group photo"),
+    )
+    .await;
     Ok(Json(json!({ "has_photo": true, "photo_version": version })))
 }
 
@@ -1483,6 +1600,15 @@ pub async fn delete_group_photo(
         &user_id,
         &actor_username,
         &member_ids,
+    )
+    .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} removed the group photo"),
     )
     .await;
     Ok(Json(json!({ "has_photo": false, "photo_version": version })))
@@ -1634,6 +1760,15 @@ pub async fn join_group_via_invite(
         &user_id,
         &actor_username,
         &member_ids,
+    )
+    .await;
+    fan_out_group_event(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+        &format!("@{actor_username} joined the group"),
     )
     .await;
     Ok(Json(group_json(&fresh)))

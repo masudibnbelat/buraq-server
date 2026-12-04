@@ -66,6 +66,39 @@
     cursor: pointer; backdrop-filter: blur(4px);
   }
   .fsbtn:hover { background: rgba(0,0,0,.65); }
+  /* v1.0.6 — MIC FIX: browsers block audible autoplay until a
+     tap. The old code only surfaced the unblock button inside
+     the microphone-only panel, so a screen/camera share played
+     video with permanently silent audio. This button appears
+     for every kind when audio.play() is rejected. */
+  .taplisten {
+    position: fixed; top: calc(70px + env(safe-area-inset-top, 0px));
+    left: 50%; transform: translateX(-50%); z-index: 11;
+    background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
+    padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
+    display: none; box-shadow: 0 4px 16px rgba(0,0,0,.5);
+  }
+  .taplisten.on { display: inline-block; }
+  /* v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
+     sharer (off by default). Bottom bar with the two toggles
+     and my own small camera preview. */
+  .vbar {
+    position: fixed; left: 50%; bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%); z-index: 11;
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.25);
+    border-radius: 999px; padding: 6px 8px; backdrop-filter: blur(4px);
+  }
+  .vbar video {
+    width: 64px; height: 48px; object-fit: cover; border-radius: 8px;
+    background: #000; display: none; margin: 0;
+  }
+  .vbar video.on { display: block; }
+  .vbtn {
+    background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.3);
+    border-radius: 999px; padding: 8px 14px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .vbtn.on { background: #2C6BED; border-color: #2C6BED; }
   main {
     position: fixed; inset: 0; width: 100%; height: 100%;
   }
@@ -197,6 +230,14 @@
       <div class="small" id="centerText">Joining the live share.</div>
     </div>
   </div>
+  <!-- v1.0.6 — MIC FIX: tap-to-listen for every kind (see CSS). -->
+  <button class="taplisten" id="tapListen" type="button">🔊 Tap to listen</button>
+  <!-- v1.0.6 — TWO-WAY viewer: my camera/mic back to the sharer. -->
+  <div class="vbar" id="viewerBar" style="display:none">
+    <video id="localVideo" muted playsinline></video>
+    <button class="vbtn" id="camBtn" type="button">📷 Camera off</button>
+    <button class="vbtn" id="micBtn" type="button">🎙 Mic off</button>
+  </div>
 </main>
 <footer id="footer">Shared live on Tabut — no app needed to watch.</footer>
 
@@ -212,6 +253,11 @@
   var micStage = document.getElementById("micStage");
   var meter = document.getElementById("meter");
   var listenBtn = document.getElementById("listenBtn");
+  var tapListen = document.getElementById("tapListen");
+  var viewerBar = document.getElementById("viewerBar");
+  var localVideo = document.getElementById("localVideo");
+  var camBtn = document.getElementById("camBtn");
+  var micBtn = document.getElementById("micBtn");
   var isMic = false; // v0.6.16: kind "microphone" — audio only, no video
   var center = document.getElementById("center");
   var spinner = document.getElementById("spinner");
@@ -240,6 +286,29 @@
   }
   muteBtn.addEventListener("click", toggleMute);
   micMuteBtn.addEventListener("click", toggleMute);
+
+  // v1.0.6 — MIC FIX: audible autoplay needs a user gesture.
+  // tryPlayAudio shows the tap-to-listen button (every kind)
+  // when play() is rejected, and any first tap on the page
+  // retries the play — the old code only unblocked audio inside
+  // the microphone-only panel.
+  function showTapListen() { tapListen.classList.add("on"); }
+  function hideTapListen() { tapListen.classList.remove("on"); }
+  function tryPlayAudio() {
+    if (!audio.srcObject) return;
+    var p = audio.play();
+    if (p && p.then) {
+      p.then(function () { hideTapListen(); }).catch(function () {
+        if (isMic) listenBtn.classList.add("on");
+        showTapListen();
+      });
+    }
+  }
+  tapListen.addEventListener("click", function () { tryPlayAudio(); });
+  document.addEventListener("pointerdown", function onFirstTap() {
+    tryPlayAudio();
+    document.removeEventListener("pointerdown", onFirstTap);
+  });
 
   var ICE_SERVERS = [
     { urls: "stun:stun.l.google.com:19302" },
@@ -307,10 +376,8 @@
   // only appears when play() is actually rejected.
   listenBtn.addEventListener("click", function () {
     if (audioCtx && audioCtx.resume) audioCtx.resume().catch(function () {});
-    var p = audio.play();
-    if (p && p.then) {
-      p.then(function () { listenBtn.classList.remove("on"); }).catch(function () {});
-    }
+    listenBtn.classList.remove("on");
+    tryPlayAudio();
   });
 
   // Fullscreen (v0.6.7): the button AND double-tap on the video.
@@ -398,6 +465,65 @@
       pc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {});
     });
   }
+  // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
+  // sharer (off by default). First tap captures (permission
+  // prompt then, not on join); later taps just enable/disable
+  // the track. A new track means a re-offer, which the host
+  // answers (share-answer below); the host's PiP follows the
+  // share-viewer-media signal.
+  var localCamStream = null, localMicStream = null;
+  var camOn = false, micOn = false;
+  function updateViewerButtons() {
+    camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
+    camBtn.classList.toggle("on", camOn);
+    micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
+    micBtn.classList.toggle("on", micOn);
+    localVideo.classList.toggle("on", camOn && !!localCamStream);
+  }
+  function sendViewerMedia() {
+    sendSignal({ kind: "share-viewer-media", room_id: room, camera: camOn, mic: micOn });
+  }
+  async function renegotiate() {
+    if (!pc) return;
+    try {
+      var offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      sendSignal({ kind: "share-offer", room_id: room, sdp: offer });
+    } catch (e) {}
+  }
+  camBtn.addEventListener("click", async function () {
+    if (!pc) return;
+    if (!camOn && !localCamStream) {
+      try {
+        localCamStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        localCamStream.getVideoTracks().forEach(function (t) { pc.addTrack(t, localCamStream); });
+        localVideo.srcObject = localCamStream;
+        localVideo.play().catch(function () {});
+        await renegotiate();
+      } catch (e) { return; }
+    }
+    camOn = !camOn;
+    if (localCamStream) localCamStream.getVideoTracks().forEach(function (t) { t.enabled = camOn; });
+    updateViewerButtons();
+    sendViewerMedia();
+  });
+  micBtn.addEventListener("click", async function () {
+    if (!pc) return;
+    if (!micOn && !localMicStream) {
+      try {
+        localMicStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        localMicStream.getAudioTracks().forEach(function (t) { pc.addTrack(t, localMicStream); });
+        await renegotiate();
+      } catch (e) { return; }
+    }
+    micOn = !micOn;
+    if (localMicStream) localMicStream.getAudioTracks().forEach(function (t) { t.enabled = micOn; });
+    updateViewerButtons();
+    sendViewerMedia();
+  });
   // v0.6.6: the connection can die AFTER video started (host
   // swiped away, network drop). The old handler only ended on
   // "failed" AND only before any track arrived — after the first
@@ -468,10 +594,9 @@
         if (ev.track && ev.track.kind === "audio") {
           audio.srcObject = ev.streams[0];
           if (isMic) showAudio();
-          var ap = audio.play();
-          if (ap && ap.catch) {
-            ap.catch(function () { listenBtn.classList.add("on"); });
-          }
+          // v1.0.6: tryPlayAudio shows the tap-to-listen button
+          // for every kind when the browser blocks autoplay.
+          tryPlayAudio();
         } else {
           video.srcObject = ev.streams[0];
           video.play().catch(function () {});
@@ -524,6 +649,16 @@
       var p = msg.payload;
       if (p.room_id && p.room_id !== room) return;
       if (p.kind === "share-offer" && p.sdp) handleOffer(p.sdp);
+      else if (p.kind === "share-answer" && p.sdp) {
+        // v1.0.6 — two-way: the host's answer to my re-offer
+        // (I added my camera/mic). Apply it like the first
+        // answer; the host's video keeps flowing.
+        if (!pc) return;
+        pc.setRemoteDescription(new RTCSessionDescription(p.sdp)).then(function () {
+          remoteDescSet = true;
+          flushIce();
+        }).catch(function () {});
+      }
       else if (p.kind === "share-ice" && p.candidate) {
         if (!pc) return;
         if (!remoteDescSet) { pendingIce.push(p.candidate); return; }
@@ -578,6 +713,9 @@
           " live — video + mic audio (mic off by default).";
       }
       connect();
+      // v1.0.6 — two-way viewer: Camera/Mic controls for screen
+      // and camera shares (microphone sessions stay audio-only).
+      if (!isMic) viewerBar.style.display = "flex";
     })
     .catch(function () {
       showEnded("This share link is invalid or has ended.",
