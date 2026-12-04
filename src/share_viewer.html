@@ -100,6 +100,52 @@
     padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
   }
   .center button:hover { background: #1f56c4; }
+  /* v0.6.16 MICROPHONE SHARE — audio-only viewer: no <video>,
+     a listening panel instead (pulsing mic rings + a live level
+     meter driven by an AnalyserNode when available; if analysis
+     is unavailable the rings keep pulsing and the meter stays
+     flat — a static "Listening…" state, never an error). The
+     video CSS above is untouched; screen/camera sessions never
+     show this panel. */
+  .micstage {
+    position: absolute; inset: 0; z-index: 2; display: none;
+    flex-direction: column; align-items: center; justify-content: center;
+    gap: 22px; text-align: center; padding: 24px; background: #111214;
+  }
+  .micstage.on { display: flex; }
+  .micring {
+    position: relative; width: 110px; height: 110px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .micring::before, .micring::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%;
+    border: 2px solid rgba(44,107,237,.55);
+    animation: micpulse 2s ease-out infinite;
+  }
+  .micring::after { animation-delay: 1s; }
+  @keyframes micpulse {
+    0% { transform: scale(.85); opacity: 1; }
+    100% { transform: scale(1.55); opacity: 0; }
+  }
+  .micdisc {
+    width: 84px; height: 84px; border-radius: 50%;
+    background: #2C6BED; display: flex; align-items: center; justify-content: center;
+  }
+  .micdisc svg { width: 40px; height: 40px; }
+  .meter { display: flex; align-items: flex-end; gap: 4px; height: 36px; }
+  .meter i {
+    width: 5px; height: 6px; border-radius: 3px; background: #2C6BED;
+    transition: height .08s linear;
+  }
+  .micstage .big { font-size: 17px; font-weight: 600; color: #fff; }
+  .micstage .small { font-size: 14px; color: #9aa0a6; max-width: 420px; line-height: 1.5; }
+  .listenbtn {
+    background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
+    padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
+    display: none;
+  }
+  .listenbtn.on { display: inline-block; }
+  .listenbtn:hover { background: #1f56c4; }
   footer {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
     padding: 12px 18px calc(14px + env(safe-area-inset-bottom, 0px)); text-align: center;
@@ -122,6 +168,18 @@
 <main>
   <div class="stage" id="stage">
     <video id="video" autoplay muted playsinline></video>
+    <audio id="audio" autoplay></audio>
+    <div class="micstage" id="micStage">
+      <div class="micring">
+        <div class="micdisc">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+        </div>
+      </div>
+      <div class="meter" id="meter"></div>
+      <div class="big">Listening…</div>
+      <div class="small">Live audio from the sharer.</div>
+      <button class="listenbtn" id="listenBtn" type="button">Tap to listen</button>
+    </div>
     <div class="center" id="center">
       <div class="spin" id="spinner"></div>
       <div class="big" id="centerTitle">Connecting…</div>
@@ -139,6 +197,11 @@
   var qs = new URLSearchParams(window.location.search);
   var pwd = qs.get("p") || qs.get("pwd") || "";
   var video = document.getElementById("video");
+  var audio = document.getElementById("audio");
+  var micStage = document.getElementById("micStage");
+  var meter = document.getElementById("meter");
+  var listenBtn = document.getElementById("listenBtn");
+  var isMic = false; // v0.6.16: kind "microphone" — audio only, no video
   var center = document.getElementById("center");
   var spinner = document.getElementById("spinner");
   var centerTitle = document.getElementById("centerTitle");
@@ -162,6 +225,63 @@
   var pc = null, ws = null, pendingIce = [], remoteDescSet = false;
   var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
   var disconnectTimer = null;
+  var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
+  var meterBars = [];
+
+  // v0.6.16: level-meter bars (24). Built once; the AnalyserNode
+  // drives their heights when available, otherwise they stay flat
+  // and the pulsing rings are the whole "listening" UI.
+  (function buildMeter() {
+    for (var i = 0; i < 24; i++) {
+      var bar = document.createElement("i");
+      meter.appendChild(bar);
+      meterBars.push(bar);
+    }
+  })();
+
+  function startMeter() {
+    if (meterStarted) return;
+    meterStarted = true;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return; // no Web Audio — static fallback (rings pulse)
+      audioCtx = new AC();
+      var src = audioCtx.createMediaElementSource(audio);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 64;
+      src.connect(analyser);
+      analyser.connect(audioCtx.destination);
+      var data = new Uint8Array(analyser.frequencyBinCount);
+      var tick = function () {
+        if (ended || !analyser) return;
+        analyser.getByteFrequencyData(data);
+        for (var j = 0; j < meterBars.length; j++) {
+          var v = data[Math.floor(j * data.length / meterBars.length)] || 0;
+          meterBars[j].style.height = (4 + (v / 255) * 32) + "px";
+        }
+        meterRaf = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch (e) {
+      // Analyser unavailable — the pulsing rings are the fallback.
+    }
+  }
+  function stopMeter() {
+    if (meterRaf) cancelAnimationFrame(meterRaf);
+    meterRaf = null;
+    if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
+    analyser = null;
+  }
+
+  // Browsers may block audible autoplay until a tap: the button
+  // only appears when play() is actually rejected.
+  listenBtn.addEventListener("click", function () {
+    if (audioCtx && audioCtx.resume) audioCtx.resume().catch(function () {});
+    var p = audio.play();
+    if (p && p.then) {
+      p.then(function () { listenBtn.classList.remove("on"); }).catch(function () {});
+    }
+  });
 
   // Fullscreen (v0.6.7): the button AND double-tap on the video.
   // Fullscreen only hides the browser chrome — the video keeps
@@ -193,6 +313,14 @@
     center.style.display = "none";
     liveBadge.classList.add("on");
   }
+  // v0.6.16: microphone sessions show the listening panel, not video.
+  function showAudio() {
+    center.style.display = "none";
+    liveBadge.classList.add("on");
+    video.style.display = "none";
+    micStage.classList.add("on");
+    startMeter();
+  }
   function showEnded(title, text) {
     if (ended) return;
     ended = true;
@@ -209,6 +337,10 @@
     if (ws) { try { ws.close(); } catch (e) {} ws = null; }
     video.srcObject = null;
     video.load();
+    audio.srcObject = null;
+    audio.load();
+    micStage.classList.remove("on");
+    stopMeter();
     showState(title, text, false);
     var oldBtn = center.querySelector("button");
     if (oldBtn) oldBtn.remove();
@@ -276,7 +408,12 @@
       sdpSemantics: "unified-plan"
     });
     // Receive-only: this tab never sends audio or video.
-    try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
+    // v0.6.16: microphone sessions ask for audio, not video.
+    if (isMic) {
+      try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
+    } else {
+      try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
+    }
     pc.onicecandidate = function (ev) {
       if (ev.candidate) {
         sendSignal({
@@ -289,9 +426,20 @@
       if (ev.streams && ev.streams[0]) {
         trackSeen = true;
         if (watchTimer) clearTimeout(watchTimer);
-        video.srcObject = ev.streams[0];
-        video.play().catch(function () {});
-        showVideo();
+        // v0.6.16: an audio track goes to the <audio> element and
+        // the listening panel; video behaviour is unchanged.
+        if (isMic || (ev.track && ev.track.kind === "audio")) {
+          audio.srcObject = ev.streams[0];
+          showAudio();
+          var ap = audio.play();
+          if (ap && ap.catch) {
+            ap.catch(function () { listenBtn.classList.add("on"); });
+          }
+        } else {
+          video.srcObject = ev.streams[0];
+          video.play().catch(function () {});
+          showVideo();
+        }
         // The sharer stopping the capture ends the track — that
         // used to leave the last frame frozen on screen.
         if (ev.track) {
@@ -367,11 +515,21 @@
       return r.json();
     })
     .then(function (info) {
+      // v0.6.16: "microphone" is audio-only — label, footer and
+      // fullscreen button follow it; screen/camera are unchanged.
+      isMic = info.kind === "microphone";
       var isCamera = info.kind === "camera";
-      kindLabel.textContent = isCamera ? "Camera share" : "Screen share";
-      footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
-        "</b> is sharing their " + (isCamera ? "camera" : "screen") +
-        " live — video only, no audio.";
+      kindLabel.textContent = isMic ? "Microphone share"
+        : (isCamera ? "Camera share" : "Screen share");
+      if (isMic) {
+        fsBtn.style.display = "none";
+        footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
+          "</b> is sharing their microphone live — audio only, no video.";
+      } else {
+        footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
+          "</b> is sharing their " + (isCamera ? "camera" : "screen") +
+          " live — video only, no audio.";
+      }
       connect();
     })
     .catch(function () {

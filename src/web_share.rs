@@ -1,5 +1,5 @@
-//! Browser share viewer (v0.6.5): watch a screen/camera share in
-//! ANY browser — no Buraq app install needed for the viewer.
+//! Browser share viewer (v0.6.5): watch a screen/camera/microphone
+//! share in ANY browser — no Buraq app install needed for the viewer.
 //!
 //! The user asked for a link that can be pasted into Chrome (or any
 //! browser, phone or desktop) and just plays. The old link was
@@ -113,7 +113,7 @@ async fn lookup_share(
 }
 
 /// Public, no-login: validate the link and tell the viewer page
-/// what it is watching (screen vs camera, host name). The password
+/// what it is watching (screen vs camera vs microphone, host name). The password
 /// is the credential; a wrong one gets the generic 404.
 pub async fn share_info(
     State(state): State<AppState>,

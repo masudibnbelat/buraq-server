@@ -1,4 +1,4 @@
-//! Share sessions: short-lived Screen / Camera Share rooms.
+//! Share sessions: short-lived Screen / Camera / Microphone Share rooms.
 //!
 //! A share is NOT a call and NOT a stored message. The server only
 //! mints and validates the room: it never sees SDP, ICE, or video
@@ -82,7 +82,7 @@ fn random_token(len: usize) -> String {
 #[derive(Deserialize)]
 pub struct CreateShareReq {
     pub viewer_username: String,
-    /// "screen" or "camera".
+    /// "screen", "camera" or "microphone".
     pub kind: String,
 }
 
@@ -102,8 +102,10 @@ pub async fn create_share(
         ));
     }
     let kind = req.kind.trim().to_lowercase();
-    if kind != "screen" && kind != "camera" {
-        return Err(ApiError::bad_request("kind must be \"screen\" or \"camera\""));
+    if kind != "screen" && kind != "camera" && kind != "microphone" {
+        return Err(ApiError::bad_request(
+            "kind must be \"screen\", \"camera\" or \"microphone\"",
+        ));
     }
     let viewer_username = req.viewer_username.trim().to_lowercase();
     // Open link session: empty or "*" means anyone with the link
