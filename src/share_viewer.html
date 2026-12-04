@@ -294,6 +294,27 @@
   // the microphone-only panel.
   function showTapListen() { tapListen.classList.add("on"); }
   function hideTapListen() { tapListen.classList.remove("on"); }
+  // v1.0.7 — MIC FIX, second round: play() on a stream whose
+  // audio track is disabled/muted RESOLVES (playing silence),
+  // so no button appeared and nothing re-checked — the viewer
+  // sat on a "playing" element hearing nothing. And the old
+  // one-time pointerdown removed itself after the FIRST tap
+  // even when no audio track existed yet, consuming the only
+  // fallback. Now: after play(), a delayed check shows the
+  // button whenever the audio track exists but the element is
+  // still paused; the pointerdown unblock stays until audio is
+  // actually playing.
+  var audioPlayCheckTimer = null;
+  function checkAudioPlaying() {
+    audioPlayCheckTimer = null;
+    if (!audio.srcObject || ended) return;
+    if (audio.paused) {
+      if (isMic) listenBtn.classList.add("on");
+      showTapListen();
+    } else {
+      hideTapListen();
+    }
+  }
   function tryPlayAudio() {
     if (!audio.srcObject) return;
     var p = audio.play();
@@ -303,11 +324,25 @@
         showTapListen();
       });
     }
+    // play() can resolve while the element is still paused
+    // (disabled/muted track): re-check after the browser
+    // settles, and show the button then.
+    if (audioPlayCheckTimer) clearTimeout(audioPlayCheckTimer);
+    audioPlayCheckTimer = setTimeout(checkAudioPlaying, 600);
   }
   tapListen.addEventListener("click", function () { tryPlayAudio(); });
-  document.addEventListener("pointerdown", function onFirstTap() {
+  document.addEventListener("pointerdown", function onPageTap() {
     tryPlayAudio();
-    document.removeEventListener("pointerdown", onFirstTap);
+    // Stay subscribed until audio is actually playing — the
+    // first tap may arrive before any audio track exists.
+    if (audio.srcObject && !audio.paused) {
+      document.removeEventListener("pointerdown", onPageTap);
+    }
+  });
+  // Returning to a backgrounded tab re-pauses audio in some
+  // browsers — retry the play on visibility.
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) tryPlayAudio();
   });
 
   var ICE_SERVERS = [
@@ -324,6 +359,15 @@
   var pc = null, ws = null, pendingIce = [], remoteDescSet = false;
   var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
   var disconnectTimer = null;
+  // v1.0.7 — AUTO-RECONNECT: a network drop (Wi-Fi off in a
+  // power cut → mobile data on) used to end the share after a
+  // 5 s grace. Now a disconnect shows "Reconnecting…" and
+  // spends an ICE restart; if ICE never recovers (~30 s) the
+  // page re-joins the room (fresh WS + fresh PC) with backoff
+  // — the share link/session stays alive across the drop.
+  var reconnectTimer = null;
+  var reconnectAttempts = 0;
+  var iceRestartTried = false;
   var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
   var meterBars = [];
 
@@ -423,6 +467,7 @@
     ended = true;
     if (watchTimer) clearTimeout(watchTimer);
     if (disconnectTimer) clearTimeout(disconnectTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     // v0.6.6: a frozen last frame is the bug — clearing srcObject
     // is what actually removes it. The old code did this too, but
     // only on paths that ever fired (share-bye / ws close); the
@@ -524,23 +569,82 @@
     updateViewerButtons();
     sendViewerMedia();
   });
+  // v1.0.7 — AUTO-RECONNECT: "Reconnecting…" state (spinner +
+  // text, NOT the end state) while ICE restarts or the page
+  // re-joins. The stream resuming (showVideo/showAudio) or
+  // the PC reporting connected hides it again.
+  function showReconnecting() {
+    if (ended) return;
+    showState("Reconnecting…", "Your network changed — the share will resume when it comes back.", true);
+    hideTapListen();
+  }
+  function hideReconnecting() {
+    if (ended) return;
+    if (!trackSeen) return;
+    if (isMic) showAudio();
+    else showVideo();
+  }
+
+  // v1.0.7 — AUTO-RECONNECT: ICE restart on the same PC (the
+  // host answers the re-offer). Single-use per drop — a second
+  // failure falls through to the full re-join below.
+  async function iceRestart() {
+    if (!pc || ended || iceRestartTried) return false;
+    iceRestartTried = true;
+    try {
+      var offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      sendSignal({ kind: "share-offer", room_id: room, sdp: offer });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // v1.0.7 — AUTO-RECONNECT: full re-join (fresh WS + fresh
+  // PC) when ICE never recovers. Backoff 1.5 s, 3 s, 6 s,
+  // 10 s, … capped at ~12 attempts; share-bye / an invalid
+  // session stops the loop (the session is really gone —
+  // showEnded already fired on those paths).
+  function scheduleRejoin() {
+    if (ended) return;
+    if (reconnectAttempts >= 12) {
+      showEnded("Share ended.", "The connection could not be restored. Try the link again.");
+      return;
+    }
+    var delay = Math.min(1500 * Math.pow(2, reconnectAttempts), 10000);
+    reconnectAttempts++;
+    showReconnecting();
+    reconnectTimer = setTimeout(function () {
+      if (ended) return;
+      connect();
+    }, delay);
+  }
+
   // v0.6.6: the connection can die AFTER video started (host
   // swiped away, network drop). The old handler only ended on
   // "failed" AND only before any track arrived — after the first
   // frame it ignored every state change, so the screen froze.
-  // Now: "disconnected" gets a 5 s grace (a brief blip recovers),
-  // then the share is over; "failed" ends at once; a track
-  // ending ends at once too.
+  // v1.0.7: "disconnected" gets a 10 s grace (a brief blip
+  // recovers on its own), then the one ICE restart is spent;
+  // if the PC is still disconnected after the restart, the
+  // full re-join takes over.
   function armDisconnectWatchdog() {
     if (disconnectTimer) clearTimeout(disconnectTimer);
-    disconnectTimer = setTimeout(function () {
-      if (ended) return;
-      if (pc && (pc.connectionState === "disconnected" ||
-                 pc.connectionState === "failed" ||
-                 pc.connectionState === "closed")) {
-        showEnded("Share ended.", "The connection to the sharer was lost.");
-      }
-    }, 5000);
+    disconnectTimer = setTimeout(checkStillDisconnected, 10000);
+  }
+  function checkStillDisconnected() {
+    if (ended || !pc) return;
+    if (pc.connectionState !== "disconnected" && pc.connectionState !== "failed") return;
+    if (!iceRestartTried) {
+      iceRestart().then(function (ok) {
+        if (!ok) { scheduleRejoin(); return; }
+        // The restart is in flight — give it 10 s to re-pair.
+        armDisconnectWatchdog();
+      });
+      return;
+    }
+    scheduleRejoin();
   }
 
   async function handleOffer(sdp) {
@@ -553,12 +657,46 @@
       var answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       sendSignal({ kind: "share-answer", room_id: room, sdp: answer });
+      // v1.0.7 — re-join with my camera/mic on: the host's
+      // offer has no m-line for my tracks, so re-offer after
+      // the answer to get them negotiated (same as the
+      // two-way toggle path).
+      if (localCamStream || localMicStream) {
+        renegotiate();
+        sendViewerMedia();
+      }
     } catch (e) {
+      // v1.0.7: a mid-share re-offer failing (host turned the
+      // mic on late / ICE restart) must NOT end the share —
+      // the existing connection keeps working without the new
+      // track. Only the FIRST offer failure ends the join.
+      if (trackSeen) return;
       showEnded("Could not join the share.", "Please ask the sharer to send a fresh link.");
     }
   }
 
   function connect() {
+    // v1.0.7 — re-join: close the old PC/WS first (handlers
+    // nulled so the old PC's "closed" event cannot end the
+    // new attempt), reset the per-attempt state, and re-add
+    // the two-way local tracks (my camera/mic, if on) to the
+    // fresh PC so they survive. trackSeen stays true — the
+    // stream was live before the drop, so the 30 s "sharer
+    // is offline" timer must not fire on a re-join.
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
+    if (pc) {
+      pc.onconnectionstatechange = null;
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      try { pc.close(); } catch (e) {}
+      pc = null;
+    }
+    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+    pendingIce = [];
+    remoteDescSet = false;
+    offerSeen = false;
+    iceRestartTried = false;
     pc = new RTCPeerConnection({
       iceServers: ICE_SERVERS,
       iceTransportPolicy: "all",
@@ -575,6 +713,12 @@
       try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
       try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
     }
+    // v1.0.7 — my camera/mic survive a re-join (two-way
+    // viewer): re-add them to the fresh PC; they are
+    // negotiated by the re-offer in handleOffer after the
+    // host's first offer is answered.
+    if (localCamStream) localCamStream.getVideoTracks().forEach(function (t) { try { pc.addTrack(t, localCamStream); } catch (e) {} });
+    if (localMicStream) localMicStream.getAudioTracks().forEach(function (t) { try { pc.addTrack(t, localMicStream); } catch (e) {} });
     pc.onicecandidate = function (ev) {
       if (ev.candidate) {
         sendSignal({
@@ -620,9 +764,21 @@
       if (!pc || ended) return;
       if (pc.connectionState === "connected") {
         if (disconnectTimer) clearTimeout(disconnectTimer);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        reconnectAttempts = 0;
+        iceRestartTried = false;
+        hideReconnecting();
       } else if (pc.connectionState === "disconnected") {
+        // v1.0.7: the network dropped — show Reconnecting…
+        // and spend the one ICE restart after the 10 s grace;
+        // if ICE never recovers, the full re-join takes over.
+        showReconnecting();
         armDisconnectWatchdog();
-      } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+      } else if (pc.connectionState === "failed") {
+        showReconnecting();
+        scheduleRejoin();
+      } else if (pc.connectionState === "closed") {
         showEnded("Share ended.", "The connection to the sharer was lost.");
       }
     };
@@ -668,9 +824,13 @@
       }
     };
     ws.onclose = function () {
-      if (!ended) {
-        showEnded("Share ended.", "The sharer stopped sharing.");
-      }
+      if (ended) return;
+      // v1.0.7: the signalling socket dying (network drop)
+      // does NOT end the share — the host may still be live.
+      // Re-join the room; the host re-offers on share-join.
+      // (A real share-bye arrives as a signal before the
+      // socket closes when the host stops sharing.)
+      scheduleRejoin();
     };
     ws.onerror = function () {
       if (!offerSeen && !trackSeen && !ended) {

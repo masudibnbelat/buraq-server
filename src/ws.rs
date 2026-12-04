@@ -341,19 +341,27 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         }
         // v0.6.6 — HOST DIED, END THE SHARE (grace window): if
         // this user was hosting a screen/camera share and their
-        // socket does not come back in 10 s (app swiped away,
-        // process killed), the viewers would otherwise sit on a
-        // frozen last frame forever — the host is dead, so no
-        // share-bye can ever arrive. After the grace, end their
-        // shares server-side: viewers get a share-bye and the
-        // session is deleted. A reconnect inside the window (a
-        // network blip, a fast app restart) cancels it — the
-        // share survives a brief drop.
+        // socket does not come back (app swiped away, process
+        // killed), the viewers would otherwise sit on a frozen
+        // last frame forever — the host is dead, so no share-bye
+        // can ever arrive. After the grace, end their shares
+        // server-side: viewers get a share-bye and the session
+        // is deleted. A reconnect inside the window (a network
+        // blip, a fast app restart) cancels it — the share
+        // survives a brief drop.
+        // v1.0.7 — AUTO-RECONNECT: the grace is 30 s, not 10 s.
+        // A Wi-Fi → mobile-data switch is manual (the user has
+        // to turn mobile data on by hand) while the host WS
+        // reconnects, so 10 s was too short to survive it.
+        // Trade-off: when the host genuinely dies (app killed),
+        // viewers now wait up to 30 s for "Share ended" — but
+        // they see the honest "Reconnecting…" state meanwhile,
+        // and the server's share-bye still ends them.
         if stale {
             let grace_state = state.clone();
             let grace_user = user_id.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 let still_gone = {
                     let peers = grace_state.peers.lock().await;
                     !peers.contains_key(&grace_user)
