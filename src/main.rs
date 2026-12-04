@@ -179,6 +179,10 @@ async fn main() {
         .route("/groups/:id/messages", post(handlers::send_group_message))
         .route("/recovery/start", post(handlers::recovery_start))
         .route("/recovery/confirm", post(handlers::recovery_confirm))
+        .route(
+            "/recovery/verify-phrase",
+            post(handlers::recovery_verify_phrase),
+        )
         .route("/recovery/cancel", post(handlers::recovery_cancel))
         .route("/auth/user-form", post(userform::user_form))
         .route("/users/me/fcm-token", post(delivery::set_fcm_token_handler))

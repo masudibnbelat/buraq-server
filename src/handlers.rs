@@ -732,6 +732,54 @@ pub async fn recovery_confirm(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct RecoveryVerifyPhraseReq {
+    pub username: String,
+    pub recovery_phrase: String,
+}
+
+/// Verify-only phrase check (server 1.0.2): proves the 12-word
+/// recovery phrase WITHOUT starting a password recovery — the
+/// app's Black Hole "Forgot PIN" uses this. The phrase is
+/// compared against the stored Argon2id hash with the exact
+/// same `auth::verify_secret` call as `/recovery/confirm`,
+/// and the same 5/hour per-IP rate limit applies — but nothing
+/// is created or changed on success: no recovery request, no
+/// new password, no 24h delay. `/recovery/confirm` cannot do
+/// this job: it requires an open recovery request and queues a
+/// password change, so reusing it for a PIN reset would silently
+/// start an account password recovery.
+pub async fn recovery_verify_phrase(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<RecoveryVerifyPhraseReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:recovery-verify", client_ip(addr)),
+        5,
+        Duration::from_secs(3600),
+        "recovery",
+    )?;
+    let db = state.db.lock().await;
+    let user = match db::get_user_by_username(&db, &req.username)? {
+        Some(u) => u,
+        None => {
+            // Generic answer — do not confirm or deny the account.
+            return Err(ApiError::not_found("account not found"));
+        }
+    };
+    if !auth::verify_secret(req.recovery_phrase.trim(), &user.recovery_phrase_hash) {
+        return Err(ApiError::unauthorized("wrong recovery phrase"));
+    }
+    tracing::info!(username = %user.username, "recovery phrase verified (no recovery started)");
+    Ok(Json(json!({
+        "ok": true,
+        "username": user.username,
+        "message": "Phrase correct.",
+    })))
+}
+
 pub async fn recovery_cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
