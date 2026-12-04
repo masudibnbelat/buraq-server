@@ -10,8 +10,15 @@
 //! Authed (Bearer token, or ?token= for downloads): POST /recovery/cancel
 //!           POST /users/me/display-name   POST /users/me/avatar
 //!           DELETE /users/me/avatar
-//!           POST /groups   GET /groups/mine
+//!           POST /groups   GET /groups/mine   GET /groups/:id
 //!           POST /groups/:id/messages
+//!           POST /groups/:id/rename   POST /groups/:id/members
+//!           POST /groups/:id/members/remove   POST /groups/:id/leave
+//!           POST /groups/:id/nickname
+//!           POST /groups/:id/photo   DELETE /groups/:id/photo
+//!           GET /groups/:id/photo   POST /groups/:id/invite
+//!           GET /group-invite/:code   POST /group-invite/:code/join
+//!           GET /invite-group/:code (public join page)
 //!
 //! The server never sees a plaintext message: /ws carries only opaque
 //! envelopes and /media carries only encrypted blobs. Nothing in this
@@ -34,7 +41,7 @@ use axum::{
     body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::Response,
+    response::{Html, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -838,15 +845,7 @@ pub async fn list_my_groups(
     let db = state.db.lock().await;
     let groups = db::get_groups_for_user(&db, &user_id)?;
     Ok(Json(json!({
-        "groups": groups
-            .iter()
-            .map(|g| json!({
-                "group_id": g.group_id,
-                "name": g.name,
-                "members": g.members,
-                "created_at": g.created_at,
-            }))
-            .collect::<Vec<_>>(),
+        "groups": groups.iter().map(group_json).collect::<Vec<_>>(),
     })))
 }
 
@@ -982,4 +981,720 @@ pub async fn send_group_message(
         db::touch_last_active(&db, &user_id)?;
     }
     Ok(Json(json!({ "sent_to": sent_to })))
+}
+
+// ---------------------------------------------------------------------------
+// Group management (v1.0.4) — every member can do all of these.
+//
+// The old app kept renames / adds / removes / nicknames in
+// SharedPreferences on one phone only, so a rename never showed in
+// the chat list, in the inbox header, or on the other phone, and a
+// member added locally never received the group's messages (the
+// server did not know them). Now the server is the source of truth:
+// every change below writes the DB and fans a kind "group-meta"
+// envelope out to the members, so their apps refresh the group
+// from /groups/mine at once — live when online, stored + delivered
+// on reconnect when offline.
+// ---------------------------------------------------------------------------
+
+/// One group's public shape, shared by list / get / mutations:
+/// name, members, photo flag + version (the app's `?v=`
+/// cache-buster), and nicknames as a {username: nickname} map.
+fn group_json(g: &db::GroupInfo) -> serde_json::Value {
+    json!({
+        "group_id": g.group_id,
+        "name": g.name,
+        "members": g.members,
+        "created_at": g.created_at,
+        "has_photo": g.photo_path.is_some(),
+        "photo_version": g.photo_version,
+        "nicknames": g
+            .nicknames
+            .iter()
+            .map(|(u, n)| (u.clone(), n.clone()))
+            .collect::<HashMap<String, String>>(),
+    })
+}
+
+/// Require membership of a group (404 when the group does not
+/// exist, 403 when the caller is not a member). Returns the group
+/// row + the caller's username, so the caller can reuse both.
+async fn require_group_member(
+    state: &AppState,
+    group_id: &str,
+    user_id: &str,
+) -> Result<(db::GroupInfo, String), ApiError> {
+    let (group, actor) = {
+        let db = state.db.lock().await;
+        let group = db::get_group(&db, group_id)?
+            .ok_or_else(|| ApiError::not_found("no such group"))?;
+        if !db::is_group_member(&db, group_id, user_id)? {
+            return Err(ApiError::forbidden(
+                "you are not a member of this group",
+            ));
+        }
+        let actor = db::get_user_by_id(&db, user_id)?
+            .ok_or_else(|| ApiError::unauthorized("account not found"))?;
+        (group, actor.username)
+    };
+    Ok((group, actor))
+}
+
+/// Fan a kind "group-meta" envelope out to `recipients`: the
+/// envelope carries only the group id — the app refreshes the
+/// group from /groups/mine on receipt. Same live-or-stored
+/// delivery as a group message (live frame when the member's
+/// socket is up, stored envelope otherwise), so an offline
+/// member still picks the change up on reconnect. The actor
+/// never gets their own event back.
+async fn fan_out_group_meta(
+    state: &AppState,
+    group_id: &str,
+    actor_id: &str,
+    actor_username: &str,
+    recipients: &[String],
+) {
+    let envelope = STANDARD.encode(
+        json!({
+            "from": actor_username,
+            "kind": "group-meta",
+            "group_id": group_id,
+            "text": "",
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    for member_id in recipients {
+        if member_id == actor_id {
+            continue;
+        }
+        let envelope_id = uuid::Uuid::new_v4().to_string();
+        // Same live frame ws.rs sends for 1-1 messages.
+        let frame = json!({
+            "type": "message",
+            "from": actor_id,
+            "envelope": envelope,
+            "id": envelope_id,
+        })
+        .to_string();
+        let online = {
+            let peers = state.peers.lock().await;
+            match peers.get(member_id) {
+                Some((tx, _)) => tx.send(frame).is_ok(),
+                None => false,
+            }
+        };
+        if !online {
+            // Offline: stored, delivered (then deleted) on next connect.
+            let db = state.db.lock().await;
+            let _ = db::store_envelope(&db, &envelope_id, member_id, actor_id, &envelope);
+        }
+    }
+}
+
+/// Fresh group row after a mutation, or 404 when the group vanished.
+fn fresh_group(
+    db: &tokio::sync::MutexGuard<'_, rusqlite::Connection>,
+    group_id: &str,
+) -> Result<db::GroupInfo, ApiError> {
+    db::get_group(db, group_id)?.ok_or_else(|| ApiError::not_found("no such group"))
+}
+
+#[derive(Deserialize)]
+pub struct RenameGroupReq {
+    pub name: String,
+}
+
+/// Rename a group. Any member may do it — no admin gate.
+pub async fn rename_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    Json(req): Json<RenameGroupReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 32 {
+        return Err(ApiError::bad_request(
+            "group name must be 1..=32 characters",
+        ));
+    }
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let (fresh, member_ids) = {
+        let db = state.db.lock().await;
+        db::rename_group(&db, &group_id, &name)?;
+        db::touch_last_active(&db, &user_id)?;
+        let fresh = fresh_group(&db, &group_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (fresh, member_ids)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(group_json(&fresh)))
+}
+
+#[derive(Deserialize)]
+pub struct AddGroupMemberReq {
+    pub username: String,
+}
+
+/// Add one member. Any member may do it — including re-adding a
+/// member who was removed (INSERT OR IGNORE makes that a plain
+/// success). The new member gets the meta event too, so the group
+/// appears in their list at once, before their first message.
+pub async fn add_group_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    Json(req): Json<AddGroupMemberReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let uname = req.username.trim().to_string();
+    if uname.is_empty() {
+        return Err(ApiError::bad_request("username is required"));
+    }
+    let (fresh, member_ids) = {
+        let db = state.db.lock().await;
+        let target = db::get_user_by_username(&db, &uname)?.ok_or_else(|| {
+            ApiError::bad_request(format!("unknown username: {uname}"))
+        })?;
+        db::add_group_member(&db, &group_id, &target.id)?;
+        db::touch_last_active(&db, &user_id)?;
+        let fresh = fresh_group(&db, &group_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (fresh, member_ids)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(group_json(&fresh)))
+}
+
+#[derive(Deserialize)]
+pub struct RemoveGroupMemberReq {
+    pub username: String,
+}
+
+/// Remove one member. Any member may do it — no admin gate. The
+/// removed member gets the meta event too, so their phone drops
+/// the group from its list at once. Removing yourself is refused
+/// here: leave the group instead (POST /groups/:id/leave).
+pub async fn remove_group_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    Json(req): Json<RemoveGroupMemberReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let uname = req.username.trim().to_string();
+    if uname.is_empty() {
+        return Err(ApiError::bad_request("username is required"));
+    }
+    if uname == actor_username {
+        return Err(ApiError::bad_request(
+            "you cannot remove yourself — leave the group instead",
+        ));
+    }
+    let (fresh, recipients) = {
+        let db = state.db.lock().await;
+        let target = db::get_user_by_username(&db, &uname)?.ok_or_else(|| {
+            ApiError::bad_request(format!("unknown username: {uname}"))
+        })?;
+        if !db::is_group_member(&db, &group_id, &target.id)? {
+            return Err(ApiError::bad_request(
+                "that user is not a member of this group",
+            ));
+        }
+        db::remove_group_member(&db, &group_id, &target.id)?;
+        db::touch_last_active(&db, &user_id)?;
+        let fresh = fresh_group(&db, &group_id)?;
+        let mut recipients = db::get_group_member_ids(&db, &group_id)?;
+        // The removed member is told too — their list drops the
+        // group instead of keeping a dead row that still gets
+        // messages (the old local-only remove did exactly that).
+        recipients.push(target.id);
+        (fresh, recipients)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &recipients,
+    )
+    .await;
+    Ok(Json(group_json(&fresh)))
+}
+
+/// Leave a group. Any member may leave at any time; the server
+/// drops the membership, so the leaver stops receiving the
+/// group's messages for real (the old local-only leave kept
+/// them on the server's member list, so messages kept arriving).
+pub async fn leave_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let member_ids = {
+        let db = state.db.lock().await;
+        db::remove_group_member(&db, &group_id, &user_id)?;
+        db::touch_last_active(&db, &user_id)?;
+        db::get_group_member_ids(&db, &group_id)?
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(json!({ "group_id": group_id, "left": true })))
+}
+
+#[derive(Deserialize)]
+pub struct SetGroupNicknameReq {
+    pub username: String,
+    pub nickname: String,
+}
+
+/// Set (or clear, with an empty nickname) one member's nickname
+/// in this group. Any member may nickname any member — no admin
+/// gate. The nickname lives on the server now, so every member
+/// sees the same name in the member list and in message bubbles.
+pub async fn set_group_nickname(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    Json(req): Json<SetGroupNicknameReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let uname = req.username.trim().to_string();
+    let nickname = req.nickname.trim().to_string();
+    if uname.is_empty() {
+        return Err(ApiError::bad_request("username is required"));
+    }
+    if nickname.chars().count() > 32 {
+        return Err(ApiError::bad_request(
+            "nickname must be at most 32 characters",
+        ));
+    }
+    let (fresh, member_ids) = {
+        let db = state.db.lock().await;
+        let target = db::get_user_by_username(&db, &uname)?.ok_or_else(|| {
+            ApiError::bad_request(format!("unknown username: {uname}"))
+        })?;
+        if !db::is_group_member(&db, &group_id, &target.id)? {
+            return Err(ApiError::bad_request(
+                "that user is not a member of this group",
+            ));
+        }
+        db::set_group_nickname(&db, &group_id, &target.id, &nickname)?;
+        db::touch_last_active(&db, &user_id)?;
+        let fresh = fresh_group(&db, &group_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (fresh, member_ids)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(group_json(&fresh)))
+}
+
+/// One group by id (name, members, photo, nicknames). Any member
+/// may read it — the app uses it to refresh the group after
+/// opening Group Info or returning from it.
+pub async fn get_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (group, _) = require_group_member(&state, &group_id, &user_id).await?;
+    Ok(Json(group_json(&group)))
+}
+
+/// Validate an image upload (group photo — same rules as a
+/// profile avatar: JPEG / PNG / WebP by content type AND magic
+/// bytes, max 512 KB). Returns the extension to store it under.
+fn image_ext_for_upload(
+    content_type: &str,
+    body: &[u8],
+) -> Result<&'static str, ApiError> {
+    let ext = match content_type {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => {
+            return Err(ApiError::bad_request(
+                "photo must be image/jpeg, image/png or image/webp",
+            ))
+        }
+    };
+    if body.len() > AVATAR_MAX_BYTES {
+        return Err(ApiError::bad_request("photo too large (max 512 KB)"));
+    }
+    // Sniff the magic bytes — the header alone is not proof.
+    let is_jpeg =
+        body.len() >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF;
+    let is_png = body.len() >= 4
+        && body[0] == 0x89
+        && body[1] == 0x50
+        && body[2] == 0x4E
+        && body[3] == 0x47;
+    // WebP: RIFF....WEBP (12 bytes: "RIFF" + size + "WEBP").
+    let is_webp = body.len() >= 12
+        && body[0] == b'R'
+        && body[1] == b'I'
+        && body[2] == b'F'
+        && body[3] == b'F'
+        && body[8] == b'W'
+        && body[9] == b'E'
+        && body[10] == b'B'
+        && body[11] == b'P';
+    if (ext == "jpg" && !is_jpeg)
+        || (ext == "png" && !is_png)
+        || (ext == "webp" && !is_webp)
+    {
+        return Err(ApiError::bad_request("not a JPEG, PNG or WebP image"));
+    }
+    Ok(ext)
+}
+
+/// Set a group's photo. Any member may do it — no admin gate.
+/// Stored at <MEDIA_DIR>/group-avatars/<group_id>.<ext>; the
+/// version bumps, so the app's `?v=` URL shows the new photo in
+/// the chat list, the inbox header and the group profile at once.
+pub async fn upload_group_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let ext = image_ext_for_upload(content_type, &body)?;
+    let dir = state.media_dir.join("group-avatars");
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| ApiError::internal("could not create group photo directory"))?;
+    let file_name = format!("{group_id}.{ext}");
+    let rel_path = format!("group-avatars/{file_name}");
+    std::fs::write(dir.join(&file_name), &body)
+        .map_err(|_| ApiError::internal("could not save group photo"))?;
+    // A re-upload in a different format leaves the old file
+    // behind — remove the other extensions (same as avatars).
+    for old_ext in ["jpg", "png", "webp"] {
+        if old_ext != ext {
+            let _ = std::fs::remove_file(dir.join(format!("{group_id}.{old_ext}")));
+        }
+    }
+    let (version, member_ids) = {
+        let db = state.db.lock().await;
+        let version = db::set_group_photo(&db, &group_id, &rel_path)?;
+        db::touch_last_active(&db, &user_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (version, member_ids)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(json!({ "has_photo": true, "photo_version": version })))
+}
+
+/// Remove a group's photo. Any member may do it. Idempotent —
+/// removing when there is no photo still returns 200.
+pub async fn delete_group_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, actor_username) =
+        require_group_member(&state, &group_id, &user_id).await?;
+    let (old_path, member_ids) = {
+        let db = state.db.lock().await;
+        let old = db::clear_group_photo(&db, &group_id)?;
+        db::touch_last_active(&db, &user_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (old, member_ids)
+    };
+    if let Some(rel) = old_path {
+        let _ = std::fs::remove_file(state.media_dir.join(&rel));
+    }
+    let version = {
+        let db = state.db.lock().await;
+        db::get_group(&db, &group_id)
+            .ok()
+            .flatten()
+            .map(|g| g.photo_version)
+            .unwrap_or(0)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(json!({ "has_photo": false, "photo_version": version })))
+}
+
+/// Serve a group's photo by group id (public, like avatars — the
+/// group id is an unguessable UUID, and the app's NetworkImage
+/// cannot send an auth header). 404 when the group has no photo.
+pub async fn get_group_photo(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (rel_path, content_type) = {
+        let db = state.db.lock().await;
+        let (rel, _version) = db::get_group_photo(&db, &group_id)?
+            .ok_or_else(|| ApiError::not_found("no group photo"))?;
+        let ct = if rel.ends_with(".webp") {
+            "image/webp"
+        } else if rel.ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        (rel, ct)
+    };
+    let bytes = match std::fs::read(state.media_dir.join(&rel_path)) {
+        Ok(b) => b,
+        Err(_) => {
+            // The file is gone (a Render restart wiped it) but the
+            // DB still claims a photo — clear the stale flag so
+            // has_photo stops lying, then 404 honestly (same as
+            // get_avatar).
+            let db = state.db.lock().await;
+            let _ = db::clear_group_photo(&db, &group_id);
+            return Err(ApiError::not_found("no group photo"));
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| ApiError::internal("could not build group photo response"))
+}
+
+// ---------------------------------------------------------------------------
+// Group invites (v1.0.4)
+// ---------------------------------------------------------------------------
+
+/// One stable invite code per group: 16 alphanumeric chars.
+fn random_invite_code() -> String {
+    use rand::{distributions::Alphanumeric, Rng};
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(16)
+        .map(char::from)
+        .collect()
+}
+
+/// Create (or return the existing) invite code for a group. Any
+/// member may do it. The code never changes, so a shared QR keeps
+/// working. The app builds the shareable link from this code:
+/// `<server>/invite-group/<code>`.
+pub async fn create_group_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(group_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (_group, _) = require_group_member(&state, &group_id, &user_id).await?;
+    let code = {
+        let db = state.db.lock().await;
+        // Retry once on a (vanishingly unlikely) code collision
+        // with another group's code.
+        match db::get_or_create_group_invite(&db, &group_id, &user_id, &random_invite_code())
+        {
+            Ok(c) => c,
+            Err(_) => db::get_or_create_group_invite(
+                &db,
+                &group_id,
+                &user_id,
+                &random_invite_code(),
+            )?,
+        }
+    };
+    Ok(Json(json!({ "group_id": group_id, "invite_code": code })))
+}
+
+/// Invite preview (authed): what the app shows before joining —
+/// name, member count, photo flag, and whether I am already a
+/// member. 404 for an unknown code.
+pub async fn preview_group_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(code): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let (group, is_member) = {
+        let db = state.db.lock().await;
+        let group_id = db::get_group_id_by_invite_code(&db, &code)?
+            .ok_or_else(|| ApiError::not_found("unknown invite code"))?;
+        let group = db::get_group(&db, &group_id)?
+            .ok_or_else(|| ApiError::not_found("unknown invite code"))?;
+        let is_member = db::is_group_member(&db, &group_id, &user_id)?;
+        (group, is_member)
+    };
+    Ok(Json(json!({
+        "group_id": group.group_id,
+        "name": group.name,
+        "member_count": group.members.len(),
+        "has_photo": group.photo_path.is_some(),
+        "photo_version": group.photo_version,
+        "is_member": is_member,
+    })))
+}
+
+/// Join a group through its invite code. Idempotent — joining a
+/// group I am already in is a plain success returning the group.
+pub async fn join_group_via_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(code): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let actor_username = {
+        let db = state.db.lock().await;
+        let actor = db::get_user_by_id(&db, &user_id)?
+            .ok_or_else(|| ApiError::unauthorized("account not found"))?;
+        actor.username
+    };
+    let group_id = {
+        let db = state.db.lock().await;
+        db::get_group_id_by_invite_code(&db, &code)?
+            .ok_or_else(|| ApiError::not_found("unknown invite code"))?
+    };
+    let (fresh, member_ids) = {
+        let db = state.db.lock().await;
+        db::add_group_member(&db, &group_id, &user_id)?;
+        db::touch_last_active(&db, &user_id)?;
+        let fresh = fresh_group(&db, &group_id)?;
+        let member_ids = db::get_group_member_ids(&db, &group_id)?;
+        (fresh, member_ids)
+    };
+    fan_out_group_meta(
+        &state,
+        &group_id,
+        &user_id,
+        &actor_username,
+        &member_ids,
+    )
+    .await;
+    Ok(Json(group_json(&fresh)))
+}
+
+/// Escape user text for the invite page (group names are user input).
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The public join page for a group invite link:
+/// GET /invite-group/<code>. No login needed — the code is the
+/// credential, like the share viewer page. Shows the group name
+/// and a big "Open in Tabut" button (tabut:// deep link, handled
+/// by the app); an unknown code gets a plain invalid-link page.
+/// The page never reveals more than the group name + member count.
+pub async fn group_invite_page(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Html<String> {
+    let group = {
+        let db = state.db.lock().await;
+        match db::get_group_id_by_invite_code(&db, &code) {
+            Ok(Some(id)) => db::get_group(&db, &id).ok().flatten(),
+            _ => None,
+        }
+    };
+    let page = match group {
+        None => format!(
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabut — Invalid invite</title>
+<style>body{{background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}}main{{text-align:center;padding:24px;max-width:420px}}h1{{font-size:22px}}p{{color:#aaa;line-height:1.5}}</style>
+</head><body><main><h1>This invite link is invalid or expired</h1>
+<p>Ask a group member for a fresh invite link, or scan the group's QR code in the Tabut app.</p></main></body></html>"#
+        ),
+        Some(g) => {
+            let name = html_escape(&g.name);
+            let count = g.members.len();
+            let members = if count == 1 {
+                "1 member".to_string()
+            } else {
+                format!("{count} members")
+            };
+            format!(
+                r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabut — Join {name}</title>
+<style>body{{background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}}main{{text-align:center;padding:24px;max-width:420px}}h1{{font-size:24px;margin:8px 0 4px}}p{{color:#aaa;line-height:1.5}}a.btn{{display:inline-block;margin-top:20px;padding:14px 28px;border-radius:999px;background:#2D36EF;color:#fff;text-decoration:none;font-weight:700;font-size:17px}}small{{display:block;margin-top:16px;color:#777}}</style>
+</head><body><main><div style="font-size:13px;letter-spacing:2px;color:#888">TABUT GROUP INVITE</div>
+<h1>{name}</h1><p>{members}</p>
+<a class="btn" href="tabut://group-invite/{code}">Open in Tabut to join</a>
+<small>Tap the button above — Tabut opens and joins you to the group.<br>Or open Tabut and scan the group's QR code instead.</small></main></body></html>"#,
+                name = name,
+                members = members,
+                code = code,
+            )
+        }
+    };
+    Html(page)
 }

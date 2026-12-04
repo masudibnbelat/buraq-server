@@ -110,7 +110,25 @@ pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
              user_id TEXT NOT NULL,
              PRIMARY KEY (group_id, user_id)
          );
-         CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);",
+         CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
+         -- Group invites (v1.0.4): one stable code per group — any
+         -- member can create it, anyone with the link can join.
+         CREATE TABLE IF NOT EXISTS group_invites (
+             code TEXT PRIMARY KEY,
+             group_id TEXT NOT NULL,
+             created_by TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_group_invites_group ON group_invites(group_id);
+         -- Per-group nicknames (v1.0.4): any member can nickname
+         -- any member. The server is the source of truth now — the
+         -- old local-only nicknames in the app are synced from here.
+         CREATE TABLE IF NOT EXISTS group_nicknames (
+             group_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             nickname TEXT NOT NULL,
+             PRIMARY KEY (group_id, user_id)
+         );",
     )?;
     // Migration for databases created before last_active_at existed:
     // adding an existing column errors, so the error is ignored on
@@ -145,6 +163,20 @@ pub fn init_db(path: &str) -> Result<Connection, rusqlite::Error> {
         "UPDATE users SET last_seen_at = last_active_at WHERE last_seen_at IS NULL",
         [],
     )?;
+    // Group photo columns (v1.0.4): the photo file lives under
+    // <MEDIA_DIR>/group-avatars/<group_id>.<ext>; photo_path is
+    // the relative path, photo_version bumps on every change so
+    // the app's `?v=` cache-buster picks the new photo up at
+    // once in the list, the header and the group profile.
+    // Same ignore-if-exists pattern as the columns above.
+    let _ = conn.execute(
+        "ALTER TABLE groups ADD COLUMN photo_path TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE groups ADD COLUMN photo_version INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(conn)
 }
 
@@ -430,6 +462,49 @@ pub struct GroupInfo {
     pub name: String,
     pub members: Vec<String>,
     pub created_at: i64,
+    /// Relative photo path under MEDIA_DIR, e.g.
+    /// "group-avatars/<group_id>.webp". None = no photo yet.
+    pub photo_path: Option<String>,
+    /// Bumps on every photo change / removal — the app's
+    /// `?v=` cache-buster, so all three places (list, header,
+    /// profile) show the new photo at once.
+    pub photo_version: i64,
+    /// (username, nickname) pairs, as stored.
+    pub nicknames: Vec<(String, String)>,
+}
+
+/// One group's members + nicknames, shared by
+/// [get_groups_for_user] and [get_group] so both build the same
+/// [GroupInfo] from the same rows.
+fn group_info_for(
+    conn: &Connection,
+    id: &str,
+    name: &str,
+    created_at: i64,
+    photo_path: Option<String>,
+    photo_version: i64,
+) -> Result<GroupInfo, rusqlite::Error> {
+    let members = {
+        let mut stmt = conn.prepare(
+            "SELECT u.username FROM group_members gm
+             JOIN users u ON u.id = gm.user_id
+             WHERE gm.group_id = ?1 ORDER BY u.username ASC",
+        )?;
+        let x = stmt
+            .query_map(params![id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    let nicknames = get_group_nicknames(conn, id)?;
+    Ok(GroupInfo {
+        group_id: id.to_string(),
+        name: name.to_string(),
+        members,
+        created_at,
+        photo_path,
+        photo_version,
+        nicknames,
+    })
 }
 
 /// All groups a user belongs to, newest first, with member usernames.
@@ -442,7 +517,7 @@ pub fn get_groups_for_user(
     // take_pending_envelopes).
     let rows = {
         let mut stmt = conn.prepare(
-            "SELECT g.id, g.name, g.created_at FROM groups g
+            "SELECT g.id, g.name, g.created_at, g.photo_path, g.photo_version FROM groups g
              JOIN group_members gm ON gm.group_id = g.id
              WHERE gm.user_id = ?1 ORDER BY g.created_at DESC",
         )?;
@@ -452,32 +527,229 @@ pub fn get_groups_for_user(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         x
     };
     let mut out = Vec::new();
-    for (id, name, created_at) in rows {
-        let members = {
-            let mut stmt = conn.prepare(
-                "SELECT u.username FROM group_members gm
-                 JOIN users u ON u.id = gm.user_id
-                 WHERE gm.group_id = ?1 ORDER BY u.username ASC",
-            )?;
-            let x = stmt
-                .query_map(params![id], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            x
-        };
-        out.push(GroupInfo {
-            group_id: id,
-            name,
-            members,
+    for (id, name, created_at, photo_path, photo_version) in rows {
+        out.push(group_info_for(
+            conn,
+            &id,
+            &name,
             created_at,
-        });
+            photo_path,
+            photo_version,
+        )?);
     }
     Ok(out)
+}
+
+/// One group by id (any member may read it) — name, members,
+/// photo and nicknames, the same shape as [get_groups_for_user].
+pub fn get_group(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<GroupInfo>, rusqlite::Error> {
+    let row = conn
+        .query_row(
+            "SELECT id, name, created_at, photo_path, photo_version FROM groups WHERE id = ?1",
+            params![group_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        None => Ok(None),
+        Some((id, name, created_at, photo_path, photo_version)) => Ok(Some(
+            group_info_for(conn, &id, &name, created_at, photo_path, photo_version)?,
+        )),
+    }
+}
+
+/// Rename a group. Any member may do it (v1.0.4: no admin gate).
+pub fn rename_group(
+    conn: &Connection,
+    group_id: &str,
+    name: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE groups SET name = ?1 WHERE id = ?2",
+        params![name, group_id],
+    )?;
+    Ok(())
+}
+
+/// Add one member. INSERT OR IGNORE, so re-adding a removed
+/// member (or adding someone already in) is a plain success.
+pub fn add_group_member(
+    conn: &Connection,
+    group_id: &str,
+    user_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?1, ?2)",
+        params![group_id, user_id],
+    )?;
+    Ok(())
+}
+
+/// Remove one member (leave is the same call with your own id).
+pub fn remove_group_member(
+    conn: &Connection,
+    group_id: &str,
+    user_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+        params![group_id, user_id],
+    )?;
+    Ok(())
+}
+
+/// Per-group nicknames, as (username, nickname) pairs.
+pub fn get_group_nicknames(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<(String, String)>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT u.username, n.nickname FROM group_nicknames n
+         JOIN users u ON u.id = n.user_id
+         WHERE n.group_id = ?1 ORDER BY u.username ASC",
+    )?;
+    let x = stmt
+        .query_map(params![group_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(x)
+}
+
+/// Set a member's nickname in a group. An empty nickname clears
+/// it (the row is deleted, so the username shows again).
+pub fn set_group_nickname(
+    conn: &Connection,
+    group_id: &str,
+    user_id: &str,
+    nickname: &str,
+) -> Result<(), rusqlite::Error> {
+    if nickname.is_empty() {
+        conn.execute(
+            "DELETE FROM group_nicknames WHERE group_id = ?1 AND user_id = ?2",
+            params![group_id, user_id],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO group_nicknames (group_id, user_id, nickname) VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id, user_id) DO UPDATE SET nickname = excluded.nickname",
+            params![group_id, user_id, nickname],
+        )?;
+    }
+    Ok(())
+}
+
+/// One stable invite code per group (v1.0.4): the first member to
+/// ask creates it, later asks get the same code back — the link
+/// never changes, so a shared QR keeps working.
+pub fn get_or_create_group_invite(
+    conn: &Connection,
+    group_id: &str,
+    created_by: &str,
+    code: &str,
+) -> Result<String, rusqlite::Error> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT code FROM group_invites WHERE group_id = ?1",
+            params![group_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(code) = existing {
+        return Ok(code);
+    }
+    conn.execute(
+        "INSERT INTO group_invites (code, group_id, created_by, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![code, group_id, created_by, chrono::Utc::now().timestamp()],
+    )?;
+    Ok(code.to_string())
+}
+
+/// Group id for an invite code, or None when the code is unknown.
+pub fn get_group_id_by_invite_code(
+    conn: &Connection,
+    code: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT group_id FROM group_invites WHERE code = ?1",
+        params![code],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Set a group's photo path and bump the version; returns the new
+/// version so the app can build the `?v=` URL at once.
+pub fn set_group_photo(
+    conn: &Connection,
+    group_id: &str,
+    rel_path: &str,
+) -> Result<i64, rusqlite::Error> {
+    conn.execute(
+        "UPDATE groups SET photo_path = ?1, photo_version = photo_version + 1 WHERE id = ?2",
+        params![rel_path, group_id],
+    )?;
+    let version: i64 = conn.query_row(
+        "SELECT photo_version FROM groups WHERE id = ?1",
+        params![group_id],
+        |row| row.get(0),
+    )?;
+    Ok(version)
+}
+
+/// Clear a group's photo (path NULL, version bumped so the cached
+/// photo is dropped everywhere). Returns the old relative path,
+/// if any, so the caller can delete the file.
+pub fn clear_group_photo(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    let old: Option<String> = conn
+        .query_row(
+            "SELECT photo_path FROM groups WHERE id = ?1",
+            params![group_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    conn.execute(
+        "UPDATE groups SET photo_path = NULL, photo_version = photo_version + 1 WHERE id = ?1",
+        params![group_id],
+    )?;
+    Ok(old)
+}
+
+/// A group's stored photo (relative path, version), or None when
+/// it has no photo.
+pub fn get_group_photo(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<(String, i64)>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT photo_path, photo_version FROM groups WHERE id = ?1 AND photo_path IS NOT NULL",
+        params![group_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .optional()
 }
 
 /// User ids of a group's members (sender excluded by the caller).

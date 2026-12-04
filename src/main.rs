@@ -70,6 +70,8 @@ async fn main() {
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
     std::fs::create_dir_all(config.media_dir.join("tmp")).expect("failed to create media tmp directory");
     std::fs::create_dir_all(config.media_dir.join("avatars")).expect("failed to create avatars directory");
+    std::fs::create_dir_all(config.media_dir.join("group-avatars"))
+        .expect("failed to create group avatars directory");
 
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
@@ -176,7 +178,34 @@ async fn main() {
         )
         .route("/groups", post(handlers::create_group))
         .route("/groups/mine", get(handlers::list_my_groups))
+        .route("/groups/:id", get(handlers::get_group))
         .route("/groups/:id/messages", post(handlers::send_group_message))
+        // Group management (v1.0.4): every member may rename, add /
+        // remove members, leave, nickname, change the photo and
+        // create an invite — no admin gate on any of these.
+        .route("/groups/:id/rename", post(handlers::rename_group))
+        .route("/groups/:id/members", post(handlers::add_group_member))
+        .route(
+            "/groups/:id/members/remove",
+            post(handlers::remove_group_member),
+        )
+        .route("/groups/:id/leave", post(handlers::leave_group))
+        .route("/groups/:id/nickname", post(handlers::set_group_nickname))
+        .route(
+            "/groups/:id/photo",
+            get(handlers::get_group_photo)
+                .post(handlers::upload_group_photo)
+                .delete(handlers::delete_group_photo),
+        )
+        .route("/groups/:id/invite", post(handlers::create_group_invite))
+        // Group invite: preview + join (authed) and the public
+        // browser join page the shared link opens.
+        .route("/group-invite/:code", get(handlers::preview_group_invite))
+        .route(
+            "/group-invite/:code/join",
+            post(handlers::join_group_via_invite),
+        )
+        .route("/invite-group/:code", get(handlers::group_invite_page))
         .route("/recovery/start", post(handlers::recovery_start))
         .route(
             "/recovery/verify-phrase",
