@@ -6,7 +6,7 @@
 //!           GET  /users/:username/public-key
 //!           GET  /users/:username/profile
 //!           GET  /users/:username/avatar
-//!           POST /recovery/start   POST /recovery/confirm
+//!           POST /recovery/start   POST /recovery/verify-phrase
 //! Authed (Bearer token, or ?token= for downloads): POST /recovery/cancel
 //!           POST /users/me/display-name   POST /users/me/avatar
 //!           DELETE /users/me/avatar
@@ -96,7 +96,7 @@ pub async fn root() -> Json<serde_json::Value> {
                       "/users/:username/avatar", "/users/me/display-name",
                       "/users/me/avatar", "/groups", "/groups/mine",
                       "/groups/:id/messages", "/recovery/start",
-                      "/recovery/confirm", "/recovery/cancel", "/ws", "/media/upload", "/media/:id"]
+                      "/recovery/verify-phrase", "/recovery/cancel", "/ws", "/media/upload", "/media/:id"]
     }))
 }
 
@@ -123,9 +123,6 @@ pub struct RegisterReq {
 pub struct RegisterRes {
     pub user_id: String,
     pub username: String,
-    /// Shown ONCE. The server stores only its hash and can never show
-    /// it again — the client must make the user write it down.
-    pub recovery_phrase: String,
     pub token: String,
     pub expires_at: i64,
 }
@@ -156,14 +153,20 @@ pub async fn register(
     if db::get_user_by_username(&db, &req.username)?.is_some() {
         return Err(ApiError::bad_request("username is already taken"));
     }
-    let phrase = auth::generate_recovery_phrase()?;
+    // v1.0.3: no recovery phrase is generated any more. The
+    // recovery credential is the 1-3 words the user sets right
+    // after registration (POST /recovery/secret/set). The
+    // recovery_phrase_hash column is NOT NULL and old rows carry
+    // a hash in it, so it is filled with the hash of a random
+    // value nobody can ever present — a placeholder, never
+    // returned, never verified against anything.
     let user = User {
         id: uuid::Uuid::new_v4().to_string(),
         username: req.username.clone(),
         password_hash: auth::hash_secret(&req.password)?,
         dob_hash,
         public_key: req.public_key,
-        recovery_phrase_hash: auth::hash_secret(&phrase)?,
+        recovery_phrase_hash: auth::hash_secret(&uuid::Uuid::new_v4().to_string())?,
         display_name: None,
         avatar_path: None,
     };
@@ -180,7 +183,6 @@ pub async fn register(
         Json(RegisterRes {
             user_id: user.id,
             username: user.username,
-            recovery_phrase: phrase,
             token,
             expires_at,
         }),
@@ -611,8 +613,9 @@ pub async fn get_avatar(
 }
 
 // ---------------------------------------------------------------------------
-// Recovery — DOB only identifies, the 12-word phrase is the only proof.
-// New password takes effect 24h AFTER the phrase is confirmed.
+// Recovery — DOB only identifies, the 1-3 recovery words are the
+// only proof. New password takes effect 24h AFTER the words are
+// confirmed.
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -648,7 +651,7 @@ pub async fn recovery_start(
     };
     // If the account stored a DOB, the supplied one must match it.
     // If no DOB was stored, identification proceeds on username alone
-    // and the phrase still has to be proven at /recovery/confirm.
+    // and the recovery words still have to be proven next.
     if let Some(stored) = &user.dob_hash {
         let supplied = req.dob.as_deref().or(req.dob_hash.as_deref());
         match supplied {
@@ -668,91 +671,33 @@ pub async fn recovery_start(
     Ok(Json(json!({
         "status": "pending",
         "username": user.username,
-        "message": "Account identified. Confirm with your 12-word recovery phrase at /recovery/confirm. The new password takes effect 24 hours AFTER the phrase is confirmed, and the old device can cancel until then.",
+        "message": "Account identified. Enter your recovery words and a new password. The new password takes effect 24 hours AFTER confirmation, and the old device can cancel until then.",
     })))
 }
 
 #[derive(Deserialize)]
-pub struct RecoveryConfirmReq {
+pub struct RecoveryVerifyWordsReq {
     pub username: String,
-    pub recovery_phrase: String,
-    pub new_password: String,
+    pub recovery_words: String,
 }
 
-pub async fn recovery_confirm(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(req): Json<RecoveryConfirmReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    rate_limited(
-        &state,
-        &format!("{}:recovery-confirm", client_ip(addr)),
-        5,
-        Duration::from_secs(3600),
-        "recovery",
-    )?;
-    auth::validate_password(&req.new_password)?;
-    let db = state.db.lock().await;
-    let user = db::get_user_by_username(&db, &req.username)?
-        .ok_or_else(|| ApiError::not_found("no recovery was started for this account"))?;
-    let rec = db::get_open_recovery(&db, &user.id)?
-        .ok_or_else(|| ApiError::bad_request("no recovery was started — call /recovery/start first"))?;
-    if rec.status != "pending" {
-        return Err(ApiError::bad_request("this recovery request is already confirmed"));
-    }
-    if rec.attempts >= db::RECOVERY_MAX_ATTEMPTS {
-        db::lock_recovery(&db, &rec.id)?;
-        return Err(ApiError::too_many_requests(
-            "too many wrong phrases — this recovery request is locked. Start a new one.",
-        ));
-    }
-    if !auth::verify_secret(req.recovery_phrase.trim(), &user.recovery_phrase_hash) {
-        let attempts = rec.attempts + 1;
-        db::bump_recovery_attempts(&db, &rec.id, attempts)?;
-        if attempts >= db::RECOVERY_MAX_ATTEMPTS {
-            db::lock_recovery(&db, &rec.id)?;
-            return Err(ApiError::too_many_requests(
-                "too many wrong phrases — this recovery request is locked. Start a new one.",
-            ));
-        }
-        return Err(ApiError::unauthorized(format!(
-            "wrong recovery phrase (attempt {attempts} of {})",
-            db::RECOVERY_MAX_ATTEMPTS
-        )));
-    }
-    let effective_at = chrono::Utc::now().timestamp() + db::RECOVERY_DELAY_SECS;
-    let new_hash = auth::hash_secret(&req.new_password)?;
-    db::confirm_recovery(&db, &rec.id, &new_hash, effective_at)?;
-    tracing::info!(username = %user.username, "recovery confirmed — new password effective in 24h");
-    Ok(Json(json!({
-        "status": "confirmed",
-        "username": user.username,
-        "effective_at": effective_at,
-        "message": "Phrase correct. The new password takes effect 24 hours from now. Your old password still works until then, and you can cancel this recovery from a logged-in device.",
-    })))
-}
-
-#[derive(Deserialize)]
-pub struct RecoveryVerifyPhraseReq {
-    pub username: String,
-    pub recovery_phrase: String,
-}
-
-/// Verify-only phrase check (server 1.0.2): proves the 12-word
-/// recovery phrase WITHOUT starting a password recovery — the
-/// app's Black Hole "Forgot PIN" uses this. The phrase is
-/// compared against the stored Argon2id hash with the exact
-/// same `auth::verify_secret` call as `/recovery/confirm`,
-/// and the same 5/hour per-IP rate limit applies — but nothing
-/// is created or changed on success: no recovery request, no
-/// new password, no 24h delay. `/recovery/confirm` cannot do
-/// this job: it requires an open recovery request and queues a
+/// Verify-only words check (server 1.0.2 checked the 12-word
+/// phrase; v1.0.3 checks the 1-3 recovery words instead): proves
+/// the words WITHOUT starting a password recovery — the app's
+/// Black Hole "Forgot PIN" uses this. The words are compared
+/// against the stored Argon2id hash (db::get_recovery_words_hash)
+/// with `auth::verify_secret`, and the same 5/hour per-IP rate
+/// limit applies — but nothing is created or changed on success:
+/// no recovery request, no new password, no 24h delay. The
+/// password-recovery confirm cannot do this job: it queues a
 /// password change, so reusing it for a PIN reset would silently
-/// start an account password recovery.
-pub async fn recovery_verify_phrase(
+/// start an account password recovery. No words set on the
+/// account → 404 telling the user to set them in Settings first
+/// (there is no fallback credential).
+pub async fn recovery_verify_words(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(req): Json<RecoveryVerifyPhraseReq>,
+    Json(req): Json<RecoveryVerifyWordsReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
@@ -769,14 +714,23 @@ pub async fn recovery_verify_phrase(
             return Err(ApiError::not_found("account not found"));
         }
     };
-    if !auth::verify_secret(req.recovery_phrase.trim(), &user.recovery_phrase_hash) {
-        return Err(ApiError::unauthorized("wrong recovery phrase"));
+    let stored = match db::get_recovery_words_hash(&db, &user.id)? {
+        Some(h) => h,
+        None => {
+            return Err(ApiError::not_found(
+                "no recovery words set for this account — set your recovery words in Settings first",
+            ));
+        }
+    };
+    let words = auth::normalize_recovery_words(&req.recovery_words);
+    if !auth::verify_secret(&words, &stored) {
+        return Err(ApiError::unauthorized("wrong recovery words"));
     }
-    tracing::info!(username = %user.username, "recovery phrase verified (no recovery started)");
+    tracing::info!(username = %user.username, "recovery words verified (no recovery started)");
     Ok(Json(json!({
         "ok": true,
         "username": user.username,
-        "message": "Phrase correct.",
+        "message": "Recovery words correct.",
     })))
 }
 

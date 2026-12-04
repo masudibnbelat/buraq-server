@@ -3,7 +3,12 @@
 //!
 //!   users:    id, username (unique), password_hash (Argon2id),
 //!             dob_hash (Argon2id, optional, identification only),
-//!             public_key, recovery_phrase_hash (Argon2id), created_at,
+//!             public_key, recovery_phrase_hash (legacy Argon2id —
+//!             the old 12-word phrase, no longer a credential and
+//!             never verified; kept so old rows stay valid),
+//!             recovery_secret_hash (Argon2id of the normalised
+//!             1-3 recovery words, NULL until the user sets them),
+//!             created_at,
 //!             display_name (optional, shown to other users),
 //!             avatar_path (optional, relative path under MEDIA_DIR,
 //!             e.g. "avatars/<user_id>.jpg" — served publicly at
@@ -23,7 +28,7 @@
 //!   recovery_requests: id, user_id, requested_at, status
 //!             (pending|confirmed|applied|cancelled|locked),
 //!             attempts, new_password_hash (Argon2id, only after the
-//!             phrase is proven), effective_at (new password becomes
+//!             words are proven), effective_at (new password becomes
 //!             live 24h after confirmation, per plan page 8).
 //!   groups:   id, name, creator_user_id, created_at. A group is only
 //!             a named member list — messages are NOT stored as group
@@ -36,7 +41,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub const RECOVERY_DELAY_SECS: i64 = 24 * 60 * 60; // 24 hours
-pub const RECOVERY_MAX_ATTEMPTS: i64 = 5;
 pub const ENVELOPE_TTL_SECS: i64 = 7 * 24 * 60 * 60; // undelivered: 7 days
 pub const MEDIA_TTL_SECS: i64 = 7 * 24 * 60 * 60; // media kept 7 days (re-downloadable), then deleted by the janitor
 /// 30-day inactivity rule (user decision, 2026-11-29): an account with
@@ -307,6 +311,25 @@ pub fn get_user_by_id(conn: &Connection, id: &str) -> Result<Option<User>, rusql
         row_to_user,
     )
     .optional()
+}
+
+/// Recovery-words hash for a user id (the Argon2id hash of the
+/// normalised 1-3 words, stored in users.recovery_secret_hash —
+/// the column name is from the earlier "secret" naming; the value
+/// IS the words). None when the account never set words. The
+/// words themselves are never stored anywhere.
+pub fn get_recovery_words_hash(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT recovery_secret_hash FROM users WHERE id = ?1",
+        params![user_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(|row| row.flatten())
 }
 
 /// Set a user's public display name (1..=32 chars, validated by the
@@ -630,7 +653,6 @@ pub struct RecoveryRequest {
     pub user_id: String,
     pub requested_at: i64,
     pub status: String,
-    pub attempts: i64,
     pub new_password_hash: Option<String>,
     pub effective_at: Option<i64>,
 }
@@ -641,9 +663,8 @@ fn row_to_recovery(row: &rusqlite::Row) -> rusqlite::Result<RecoveryRequest> {
         user_id: row.get(1)?,
         requested_at: row.get(2)?,
         status: row.get(3)?,
-        attempts: row.get(4)?,
-        new_password_hash: row.get(5)?,
-        effective_at: row.get(6)?,
+        new_password_hash: row.get(4)?,
+        effective_at: row.get(5)?,
     })
 }
 
@@ -659,29 +680,13 @@ pub fn create_recovery_request(conn: &Connection, id: &str, user_id: &str) -> Re
 /// Latest open (pending/confirmed) recovery request for a user, if any.
 pub fn get_open_recovery(conn: &Connection, user_id: &str) -> Result<Option<RecoveryRequest>, rusqlite::Error> {
     conn.query_row(
-        "SELECT id, user_id, requested_at, status, attempts, new_password_hash, effective_at
+        "SELECT id, user_id, requested_at, status, new_password_hash, effective_at
          FROM recovery_requests WHERE user_id = ?1 AND status IN ('pending', 'confirmed')
          ORDER BY requested_at DESC LIMIT 1",
         params![user_id],
         row_to_recovery,
     )
     .optional()
-}
-
-pub fn bump_recovery_attempts(conn: &Connection, id: &str, attempts: i64) -> Result<(), rusqlite::Error> {
-    conn.execute(
-        "UPDATE recovery_requests SET attempts = ?1 WHERE id = ?2",
-        params![attempts, id],
-    )?;
-    Ok(())
-}
-
-pub fn lock_recovery(conn: &Connection, id: &str) -> Result<(), rusqlite::Error> {
-    conn.execute(
-        "UPDATE recovery_requests SET status = 'locked' WHERE id = ?1",
-        params![id],
-    )?;
-    Ok(())
 }
 
 pub fn confirm_recovery(

@@ -6,9 +6,9 @@
 //!   * WebSocket relay of opaque E2EE envelopes (online = instant,
 //!     offline = stored encrypted envelope, deleted on delivery)
 //!   * chunked upload / re-downloadable (7 days) encrypted media blobs
-//!   * recovery that DOB can only *identify* — the 12-word phrase is
-//!     the only proof, and a new password takes effect 24h after it
-//!     is confirmed.
+//!   * recovery that DOB can only *identify* — the 1-3 recovery
+//!     words are the only proof, and a new password takes effect
+//!     24h after they are confirmed.
 //! It NEVER stores a plaintext message, a private key, or a password.
 //! No paid service anywhere (see README.md — zero-cost rule).
 
@@ -178,10 +178,9 @@ async fn main() {
         .route("/groups/mine", get(handlers::list_my_groups))
         .route("/groups/:id/messages", post(handlers::send_group_message))
         .route("/recovery/start", post(handlers::recovery_start))
-        .route("/recovery/confirm", post(handlers::recovery_confirm))
         .route(
             "/recovery/verify-phrase",
-            post(handlers::recovery_verify_phrase),
+            post(handlers::recovery_verify_words),
         )
         .route("/recovery/cancel", post(handlers::recovery_cancel))
         .route("/auth/user-form", post(userform::user_form))
@@ -205,6 +204,7 @@ async fn main() {
         .route("/share/ws", get(web_share::share_ws_handler))
         .route("/recovery/secret/set", post(recovery::set_secret))
         .route("/recovery/secret/confirm", post(recovery::confirm_secret))
+        .route("/recovery/words/status", get(recovery::words_status))
         .route("/ws", get(ws::ws_handler))
         .route("/media/upload", post(media::upload_chunk))
         .route("/media/:id", get(media::download))

@@ -1,5 +1,6 @@
 //! Auth helpers: username rules, Argon2id password hashing, recovery
-//! phrases (real BIP39, 12 words), and hand-rolled HMAC-SHA256 tokens.
+//! words (1-3 user-chosen words, normalised), and hand-rolled
+//! HMAC-SHA256 tokens.
 //!
 //! No paid auth service, no JWT provider. A token is:
 //!   base64url(user_id) "." base64url(expires_unix) "." base64url(hmac)
@@ -13,9 +14,7 @@ use argon2::{
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use bip39::{Language, Mnemonic};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -65,7 +64,7 @@ pub fn validate_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Argon2id hash of a password (or a DOB / recovery phrase — the same
+/// Argon2id hash of a password (or a DOB / recovery words — the same
 /// one-way function, so the server never stores the raw value).
 pub fn hash_secret(value: &str) -> Result<String, ApiError> {
     let salt = SaltString::generate(&mut OsRng);
@@ -87,17 +86,35 @@ pub fn verify_secret(value: &str, stored_hash: &str) -> bool {
         .is_ok()
 }
 
-/// Generate a fresh 12-word BIP39 recovery phrase (128-bit entropy).
-/// The phrase is shown to the user ONCE at registration; the server
-/// stores only its Argon2id hash — it can never show it again.
-pub fn generate_recovery_phrase() -> Result<String, ApiError> {
-    // bip39 2.x has no `Mnemonic::generate_in` — generate 128-bit
-    // entropy (16 bytes = 12 words) and build the mnemonic from it.
-    let mut entropy = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut entropy);
-    let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)
-        .map_err(|e| ApiError::internal(format!("could not generate recovery phrase: {e}")))?;
-    Ok(mnemonic.to_string())
+/// Normalise recovery words (v1.0.3): lowercase, trim, collapse
+/// any run of whitespace to a single space. The words themselves
+/// are unchanged — only case and spacing are ignored, so
+/// "Apple  BANANA" and "apple banana" are the same words.
+/// Applied identically at set-time and at every verify, so the
+/// stored Argon2id hash always covers the normalised form.
+pub fn normalize_recovery_words(value: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Validate normalised recovery words: 1-3 words, 3-64 chars
+/// joined. One word is allowed ("mango"); four words are not.
+pub fn validate_recovery_words(normalized: &str) -> Result<(), ApiError> {
+    let count = normalized.split(' ').filter(|w| !w.is_empty()).count();
+    if count < 1 || count > 3 {
+        return Err(ApiError::bad_request(
+            "recovery words must be 1-3 words",
+        ));
+    }
+    if normalized.chars().count() < 3 || normalized.chars().count() > 64 {
+        return Err(ApiError::bad_request(
+            "recovery words must be 3-64 characters",
+        ));
+    }
+    Ok(())
 }
 
 pub fn issue_token(secret: &str, user_id: &str) -> (String, i64) {

@@ -10,9 +10,10 @@
 //!     NO account is created, nothing is overwritten — an existing
 //!     username can never be re-registered through this endpoint.
 //!   * username does not exist -> a new account is created exactly
-//!     like POST /register (Argon2id password hash, fresh 12-word
-//!     recovery phrase shown ONCE, 30-day token). The response
-//!     carries created=true and the phrase.
+//!     like POST /register (Argon2id password hash, 30-day token).
+//!     The response carries created=true. The recovery credential
+//!     is the 1-3 words the user sets right after, via
+//!     POST /recovery/secret/set — no phrase is generated.
 //!
 //! Enumeration note: like /register ("username is already taken"),
 //! this endpoint necessarily reveals whether a name is taken to
@@ -55,9 +56,6 @@ pub struct UserFormRes {
     pub created: bool,
     pub user_id: String,
     pub username: String,
-    /// Shown ONCE, only when created == true. Null on login.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery_phrase: Option<String>,
     pub token: String,
     pub expires_at: i64,
     pub recovery_pending: bool,
@@ -115,7 +113,6 @@ pub async fn user_form(
                 created: false,
                 user_id: user.id,
                 username: user.username,
-                recovery_phrase: None,
                 token,
                 expires_at,
                 recovery_pending,
@@ -134,14 +131,16 @@ pub async fn user_form(
         Some(dob) if !dob.trim().is_empty() => Some(auth::hash_secret(dob.trim())?),
         _ => None,
     };
-    let phrase = auth::generate_recovery_phrase()?;
+    // v1.0.3: no recovery phrase is generated any more (see
+    // handlers::register — same legacy placeholder hash for the
+    // NOT NULL recovery_phrase_hash column, never verified).
     let user = User {
         id: uuid::Uuid::new_v4().to_string(),
         username: username.clone(),
         password_hash: auth::hash_secret(&req.password)?,
         dob_hash,
         public_key,
-        recovery_phrase_hash: auth::hash_secret(&phrase)?,
+        recovery_phrase_hash: auth::hash_secret(&uuid::Uuid::new_v4().to_string())?,
         display_name: None,
         avatar_path: None,
     };
@@ -157,7 +156,6 @@ pub async fn user_form(
             created: true,
             user_id: user.id,
             username: user.username,
-            recovery_phrase: Some(phrase),
             token,
             expires_at,
             recovery_pending: false,
