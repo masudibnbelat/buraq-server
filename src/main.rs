@@ -73,6 +73,28 @@ async fn main() {
     std::fs::create_dir_all(config.media_dir.join("group-avatars"))
         .expect("failed to create group avatars directory");
 
+    // FRIENDS-ONLY STORIES (v1.0.8): purge any stories posted as
+    // public before the change — rows + audience/view rows here,
+    // media files below. Runs on every boot (no-op when none are
+    // left) and AFTER maybe_restore, so public stories restored
+    // from an older backup are purged too. The janitor's first
+    // backup (shortly after boot) then replaces stories.enc /
+    // buraq.db.enc with the purged state — the backup files are
+    // replaced whole, never appended.
+    match stories::delete_public_stories(&conn) {
+        Ok(ids) => {
+            if !ids.is_empty() {
+                tracing::info!(stories = ids.len(), "deleted public stories (friends-only policy)");
+            }
+            for id in ids {
+                let _ = std::fs::remove_file(
+                    config.media_dir.join("stories").join(format!("{id}.bin")),
+                );
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "public-story purge failed"),
+    }
+
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         config: config.clone(),

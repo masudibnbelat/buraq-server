@@ -13,13 +13,17 @@
 //!   * 24h expiry — feed and view/media refuse expired stories, and
 //!     `delete_expired_stories` (hourly janitor, wired in main.rs)
 //!     removes their rows + files.
-//!   * Audience — `public` = any logged-in user; `friends` /
-//!     `specific` = only the user ids in `story_visible_to` (plus the
-//!     author). The server has NO friend graph — friend requests are
-//!     local-only on the client — so for `friends` the client sends
-//!     its accepted-chat snapshot as `visible_to` at post time. That
-//!     snapshot is what the server enforces; a user accepted AFTER
-//!     the story was posted does not retroactively gain access.
+//!   * Audience — FRIENDS ONLY (v1.0.8): there is no public
+//!     audience any more. `friends` / `specific` = only the user
+//!     ids in `story_visible_to` (plus the author); create rejects
+//!     `visibility=public`, and `delete_public_stories` (boot
+//!     purge, called from main.rs) removes the public rows posted
+//!     before the change. The server has NO friend graph — friend
+//!     requests are local-only on the client — so for `friends`
+//!     the client sends its accepted-chat snapshot as `visible_to`
+//!     at post time. That snapshot is what the server enforces; a
+//!     user accepted AFTER the story was posted does not
+//!     retroactively gain access.
 //!   * View count + viewer list come from `story_views`.
 //!
 //! Media: a photo/video story references a chunked upload made first
@@ -119,6 +123,37 @@ pub fn delete_expired_stories(
     Ok(ids)
 }
 
+/// Boot purge (friends-only, v1.0.8): delete every story whose
+/// visibility is 'public' — rows + audience/view rows. Returns
+/// the story ids whose media files the caller must remove from
+/// `<MEDIA_DIR>/stories/<id>.bin` (same pattern as
+/// `delete_expired_stories`). Runs on every boot (idempotent: a
+/// no-op once none are left) AFTER `maybe_restore`, so public
+/// stories restored from an older backup are purged too. The
+/// next backup (`backup_now`, hourly + shortly after boot)
+/// replaces `stories.enc` / `buraq.db.enc` whole — never
+/// appended — so the deleted stories leave the backup as well.
+pub fn delete_public_stories(
+    conn: &Connection,
+) -> Result<Vec<String>, rusqlite::Error> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM stories WHERE visibility = 'public'")?;
+        let x = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        x
+    };
+    for id in &ids {
+        conn.execute("DELETE FROM story_views WHERE story_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM story_visible_to WHERE story_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM stories WHERE id = ?1", params![id])?;
+    }
+    Ok(ids)
+}
+
 // ---- Row / JSON ------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -174,13 +209,13 @@ fn viewed_by(conn: &Connection, story_id: &str, user_id: &str) -> Result<bool, r
     Ok(n > 0)
 }
 
-/// Audience check. The author always can. Public = any logged-in
-/// user. Friends / specific = membership in `story_visible_to`.
+/// Audience check. The author always can. Friends / specific =
+/// membership in `story_visible_to`. There is NO public audience
+/// any more (friends-only, v1.0.8): a surviving
+/// `visibility='public'` row is visible to its author only — the
+/// boot purge deletes such rows anyway.
 fn can_view(conn: &Connection, story: &StoryRow, viewer_id: &str) -> Result<bool, rusqlite::Error> {
     if story.author_user_id == viewer_id {
-        return Ok(true);
-    }
-    if story.visibility == "public" {
         return Ok(true);
     }
     let n: i64 = conn.query_row(
@@ -247,14 +282,17 @@ pub async fn create_story(
     if kind != "text" && kind != "photo" && kind != "video" {
         return Err(ApiError::bad_request("kind must be text, photo or video"));
     }
+    // Friends-only (v1.0.8): no public stories. An empty
+    // visibility defaults to friends, and `public` is rejected —
+    // an old client (or a raw API call) cannot post one.
     let visibility = if req.visibility.trim().is_empty() {
-        "public".to_string()
+        "friends".to_string()
     } else {
         req.visibility.trim().to_lowercase()
     };
-    if visibility != "public" && visibility != "friends" && visibility != "specific" {
+    if visibility != "friends" && visibility != "specific" {
         return Err(ApiError::bad_request(
-            "visibility must be public, friends or specific",
+            "visibility must be friends or specific — public stories are not allowed",
         ));
     }
     let text = req.text.trim().to_string();
@@ -273,7 +311,8 @@ pub async fn create_story(
 
     // Resolve the audience usernames to user ids BEFORE inserting.
     // `specific` needs at least one real user; `friends` may be an
-    // empty snapshot (author-only story); `public` ignores the list.
+    // empty snapshot (author-only story). There is no `public`
+    // branch any more (friends-only, v1.0.8).
     let mut audience_ids: Vec<String> = Vec::new();
     {
         let db = state.db.lock().await;
