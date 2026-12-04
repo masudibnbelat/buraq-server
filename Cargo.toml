@@ -1,6 +1,6 @@
 [package]
 name = "buraq-server"
-version = "0.6.16"
+version = "0.6.19"
 edition = "2021"
 description = "Buraq server — Axum relay only. Never stores plaintext messages."
 license = "MIT"

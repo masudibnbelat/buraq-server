@@ -509,7 +509,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                         &push_state,
                         fcm_token,
                         &push_to_user_id,
-                        "Buraq",
+                        "Tabut",
                         "New message",
                         &data,
                     )
@@ -547,7 +547,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     state,
                     fcm_token,
                     &to_user_id,
-                    "Buraq",
+                    "Tabut",
                     "New message",
                     &data,
                 )
@@ -927,7 +927,7 @@ async fn store_missed_call(
         state,
         fcm_token,
         to_user_id,
-        "Buraq",
+        "Tabut",
         if is_video {
             "Missed video call"
         } else {

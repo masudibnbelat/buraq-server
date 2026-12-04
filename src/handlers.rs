@@ -87,7 +87,7 @@ fn rate_limited(
 
 pub async fn root() -> Json<serde_json::Value> {
     Json(json!({
-        "name": "buraq-server",
+        "name": "tabut",
         "phase": 1,
         "status": "ok",
         "description": "Axum relay only — it delivers encrypted envelopes, it never reads messages.",

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Buraq — Live Share</title>
+<title>Tabut — Live Share</title>
 <style>
   /* v0.6.7 LAYOUT CORRECTION — v0.6.6 went too far the other
      way: object-fit: cover at 100% x 100% stretched/cropped a
@@ -158,11 +158,18 @@
 </head>
 <body>
 <header>
-  <div class="logo">b</div>
-  <h1>Buraq</h1>
+  <div class="logo">t</div>
+  <h1>Tabut</h1>
   <span class="kind" id="kindLabel">Live share</span>
   <div class="spacer"></div>
   <span class="badge" id="liveBadge">● LIVE</span>
+  <!-- v0.6.17/0.6.18 — MUTE (all shares now, shown once the
+       kind is known): the link viewer had no way to silence the
+       audio. Toggles the <audio> element's muted flag; the label
+       follows the real state. v0.6.18: screen AND camera shares
+       carry a mic track too (off by default), so the button is
+       shown for every kind. -->
+  <button class="fsbtn" id="muteBtn" type="button" title="Mute / unmute" style="display:none">🔊 Sound on</button>
   <button class="fsbtn" id="fsBtn" type="button" title="Fullscreen">⛶ Fullscreen</button>
 </header>
 <main>
@@ -178,6 +185,10 @@
       <div class="meter" id="meter"></div>
       <div class="big">Listening…</div>
       <div class="small">Live audio from the sharer.</div>
+      <!-- v0.6.17 — MUTE on the listening panel too (same toggle
+           as the header button): a viewer on a phone should not
+           have to reach the top bar to silence the audio. -->
+      <button class="listenbtn" id="micMuteBtn" type="button" style="display:none">🔊 Mute</button>
       <button class="listenbtn" id="listenBtn" type="button">Tap to listen</button>
     </div>
     <div class="center" id="center">
@@ -187,7 +198,7 @@
     </div>
   </div>
 </main>
-<footer id="footer">Shared live on Buraq — no app needed to watch.</footer>
+<footer id="footer">Shared live on Tabut — no app needed to watch.</footer>
 
 <script>
 (function () {
@@ -210,6 +221,25 @@
   var kindLabel = document.getElementById("kindLabel");
   var footer = document.getElementById("footer");
   var fsBtn = document.getElementById("fsBtn");
+  var muteBtn = document.getElementById("muteBtn");
+  var micMuteBtn = document.getElementById("micMuteBtn");
+
+  // v0.6.17/0.6.18 — MUTE for link viewers: the viewer had
+  // no mute button at all. One toggle for both buttons (header
+  // + listening panel); the labels always show the real
+  // audio.muted state. v0.6.18: both video kinds carry audio
+  // too, so the header button is shown for every kind.
+  function updateMuteButtons() {
+    var label = audio.muted ? "🔇 Muted" : "🔊 Sound on";
+    muteBtn.textContent = label;
+    micMuteBtn.textContent = audio.muted ? "🔇 Unmute" : "🔊 Mute";
+  }
+  function toggleMute() {
+    audio.muted = !audio.muted;
+    updateMuteButtons();
+  }
+  muteBtn.addEventListener("click", toggleMute);
+  micMuteBtn.addEventListener("click", toggleMute);
 
   var ICE_SERVERS = [
     { urls: "stun:stun.l.google.com:19302" },
@@ -340,6 +370,7 @@
     audio.srcObject = null;
     audio.load();
     micStage.classList.remove("on");
+    muteBtn.style.display = "none";
     stopMeter();
     showState(title, text, false);
     var oldBtn = center.querySelector("button");
@@ -408,11 +439,15 @@
       sdpSemantics: "unified-plan"
     });
     // Receive-only: this tab never sends audio or video.
-    // v0.6.16: microphone sessions ask for audio, not video.
+    // v0.6.18: screen AND camera sessions can carry a mic audio
+    // track (off by default), so ask for both — a mic track
+    // that never comes costs nothing. Microphone sessions
+    // (old builds) ask for audio only.
     if (isMic) {
       try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
     } else {
       try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
+      try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
     }
     pc.onicecandidate = function (ev) {
       if (ev.candidate) {
@@ -426,11 +461,13 @@
       if (ev.streams && ev.streams[0]) {
         trackSeen = true;
         if (watchTimer) clearTimeout(watchTimer);
-        // v0.6.16: an audio track goes to the <audio> element and
-        // the listening panel; video behaviour is unchanged.
-        if (isMic || (ev.track && ev.track.kind === "audio")) {
+        // v0.6.18: an audio track goes to the <audio> element
+        // only — the listening panel is for microphone sessions
+        // alone, or a mic track arriving mid-share would hide the
+        // video. Video behaviour is unchanged.
+        if (ev.track && ev.track.kind === "audio") {
           audio.srcObject = ev.streams[0];
-          showAudio();
+          if (isMic) showAudio();
           var ap = audio.play();
           if (ap && ap.catch) {
             ap.catch(function () { listenBtn.classList.add("on"); });
@@ -442,9 +479,14 @@
         }
         // The sharer stopping the capture ends the track — that
         // used to leave the last frame frozen on screen.
+        // v0.6.18: only a VIDEO track ending ends the share — an
+        // audio track ending just means the mic died or was
+        // stopped, and the video goes on.
         if (ev.track) {
           ev.track.onended = function () {
-            if (!ended) showEnded("Share ended.", "The sharer stopped sharing.");
+            if (!ended && (isMic || ev.track.kind === "video")) {
+              showEnded("Share ended.", "The sharer stopped sharing.");
+            }
           };
         }
       }
@@ -516,19 +558,24 @@
     })
     .then(function (info) {
       // v0.6.16: "microphone" is audio-only — label, footer and
-      // fullscreen button follow it; screen/camera are unchanged.
+      // fullscreen button follow it. v0.6.18: screen/camera carry
+      // a mic track too (off by default), so the header mute
+      // button is shown for every kind.
       isMic = info.kind === "microphone";
       var isCamera = info.kind === "camera";
       kindLabel.textContent = isMic ? "Microphone share"
         : (isCamera ? "Camera share" : "Screen share");
+      muteBtn.style.display = "inline-block";
+      updateMuteButtons();
       if (isMic) {
         fsBtn.style.display = "none";
+        micMuteBtn.style.display = "inline-block";
         footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
           "</b> is sharing their microphone live — audio only, no video.";
       } else {
         footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
           "</b> is sharing their " + (isCamera ? "camera" : "screen") +
-          " live — video only, no audio.";
+          " live — video + mic audio (mic off by default).";
       }
       connect();
     })
