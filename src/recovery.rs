@@ -31,6 +31,7 @@
 use crate::{
     auth,
     db,
+    delivery,
     errors::ApiError,
     handlers::require_auth,
     state::AppState,
@@ -112,6 +113,218 @@ pub async fn words_status(
     let db = state.db.lock().await;
     let set = db::get_recovery_words_hash(&db, &user_id)?.is_some();
     Ok(Json(json!({ "set": set })))
+}
+
+/// Delete the account (Settings → Delete account): the 1-3
+/// recovery words are the ONLY credential — no password, no
+/// token (the user's call). Same 5/hour per-user rate limit as
+/// the recovery confirm, so the words cannot be guessed at
+/// speed. Words not set → 404 (set them in Settings first);
+/// wrong words → 401. On success the account is gone for good:
+/// the users row, queued envelopes to/from the user, uploaded
+/// media rows + files, recovery requests, stories (+ audience /
+/// view rows + media files), group memberships (groups left with
+/// no members are deleted too, with their invites, nicknames and
+/// avatar file), invites the user created, nicknames on the user,
+/// the FCM token and any live share sessions. Messages need no
+/// deletion — they are local-only on devices, relayed as base64,
+/// with no server message DB. Files are removed best-effort
+/// after the rows, like delete_story.
+#[derive(Deserialize)]
+pub struct DeleteAccountReq {
+    pub username: String,
+    pub recovery_words: String,
+}
+
+pub async fn delete_account(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteAccountReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.limiter.allow(
+        &format!("account-delete:{}", req.username.trim().to_lowercase()),
+        5,
+        Duration::from_secs(3600),
+    ) {
+        return Err(ApiError::too_many_requests(
+            "too many delete attempts — try again later",
+        ));
+    }
+    let user = {
+        let db = state.db.lock().await;
+        db::get_user_by_username(&db, req.username.trim())?
+            .ok_or_else(|| ApiError::not_found("account not found"))?
+    };
+    let stored = {
+        let db = state.db.lock().await;
+        match db::get_recovery_words_hash(&db, &user.id)? {
+            Some(h) => h,
+            // No words on this account — there is no fallback
+            // credential. The user must set words in Settings
+            // first (from a logged-in device).
+            None => {
+                return Err(ApiError::not_found(
+                    "no recovery words set for this account — set your recovery words in Settings first",
+                ))
+            }
+        }
+    };
+    let words = auth::normalize_recovery_words(&req.recovery_words);
+    if !auth::verify_secret(&words, &stored) {
+        return Err(ApiError::unauthorized("Wrong recovery words, try again."));
+    }
+    // Words correct — delete everything, rows first, files after.
+    // The user's id + username are kept in locals: the users row
+    // is deleted below, so nothing is read back from it after.
+    let user_id = user.id.clone();
+    let username = user.username.clone();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    {
+        let mut db = state.db.lock().await;
+        // Delivery tables (fcm_tokens, sent_envelopes,
+        // delivery_receipts) are created lazily by the delivery
+        // functions, never at startup — make sure they exist
+        // before deleting from them, or a fresh DB 500s here.
+        delivery::ensure_delivery_tables(&db)?;
+        // One transaction: a failure anywhere rolls the whole
+        // delete back instead of leaving a half-deleted account.
+        let tx = db.transaction()?;
+        let db = &tx;
+        // Stories by this author: rows + media files. The
+        // media_path column is the rel path under MEDIA_DIR
+        // (same shape delete_story removes).
+        let story_media: Vec<Option<String>> = {
+            let mut stmt = db.prepare(
+                "SELECT media_path FROM stories WHERE author_user_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for rel in story_media.into_iter().flatten() {
+            files.push(state.media_dir.join(rel));
+        }
+        db.execute(
+            "DELETE FROM story_views WHERE story_id IN (SELECT id FROM stories WHERE author_user_id = ?1)",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM story_visible_to WHERE story_id IN (SELECT id FROM stories WHERE author_user_id = ?1)",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM stories WHERE author_user_id = ?1",
+            params![user_id],
+        )?;
+        // Rows where this user is only a viewer / audience member.
+        db.execute(
+            "DELETE FROM story_visible_to WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM story_views WHERE viewer_user_id = ?1",
+            params![user_id],
+        )?;
+        // Queued messages + delivery records, both directions.
+        db.execute(
+            "DELETE FROM envelopes WHERE to_user_id = ?1 OR from_user_id = ?1",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM sent_envelopes WHERE to_user_id = ?1 OR from_user_id = ?1",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM delivery_receipts WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        // Uploaded media rows + their files (<MEDIA_DIR>/<id>.bin).
+        let media_ids: Vec<String> = {
+            let mut stmt = db.prepare(
+                "SELECT id FROM media WHERE owner_user_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &media_ids {
+            files.push(state.media_dir.join(format!("{id}.bin")));
+        }
+        db.execute(
+            "DELETE FROM media WHERE owner_user_id = ?1",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM recovery_requests WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        // Groups: leave every group, then delete the groups left
+        // with no members at all (with their invites, nicknames
+        // and avatar file — a dead group keeps nothing behind).
+        db.execute(
+            "DELETE FROM group_members WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        let empty_groups: Vec<(String, Option<String>)> = {
+            let mut stmt = db.prepare(
+                "SELECT id, photo_path FROM groups WHERE id NOT IN (SELECT group_id FROM group_members)",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (group_id, photo_path) in &empty_groups {
+            if let Some(rel) = photo_path {
+                files.push(state.media_dir.join(rel));
+            }
+            db.execute(
+                "DELETE FROM group_invites WHERE group_id = ?1",
+                params![group_id],
+            )?;
+            db.execute(
+                "DELETE FROM group_nicknames WHERE group_id = ?1",
+                params![group_id],
+            )?;
+            db.execute("DELETE FROM groups WHERE id = ?1", params![group_id])?;
+        }
+        // Invites this user created (for groups that survive) and
+        // nicknames on this user.
+        db.execute(
+            "DELETE FROM group_invites WHERE created_by = ?1",
+            params![user_id],
+        )?;
+        db.execute(
+            "DELETE FROM group_nicknames WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        db.execute("DELETE FROM fcm_tokens WHERE user_id = ?1", params![user_id])?;
+        db.execute(
+            "DELETE FROM share_sessions WHERE host_user_id = ?1 OR viewer_username = ?2",
+            params![user_id, username],
+        )?;
+        db.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+        tx.commit()?;
+    }
+    // Files, best-effort (a missing file is already gone).
+    for path in &files {
+        let _ = std::fs::remove_file(path);
+    }
+    for ext in ["jpg", "png", "webp"] {
+        let _ = std::fs::remove_file(
+            state
+                .media_dir
+                .join("avatars")
+                .join(format!("{user_id}.{ext}")),
+        );
+    }
+    tracing::info!(username = %username, "account deleted");
+    Ok(Json(json!({
+        "status": "deleted",
+        "username": username,
+        "message": "Account deleted.",
+    })))
 }
 
 #[derive(Deserialize)]

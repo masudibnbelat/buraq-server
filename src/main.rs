@@ -256,6 +256,7 @@ async fn main() {
         .route("/recovery/secret/set", post(recovery::set_secret))
         .route("/recovery/secret/confirm", post(recovery::confirm_secret))
         .route("/recovery/words/status", get(recovery::words_status))
+        .route("/account/delete", post(recovery::delete_account))
         .route("/ws", get(ws::ws_handler))
         .route("/media/upload", post(media::upload_chunk))
         .route("/media/:id", get(media::download))
