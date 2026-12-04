@@ -2,13 +2,13 @@
 //! GitHub repo — the fix for Render-free data loss (v0.3.0).
 //!
 //! THE PROBLEM: Render free web services have an ephemeral filesystem.
-//! `data/buraq.db` lives inside the container, so every redeploy or
+//! `data/tabut.db` lives inside the container, so every redeploy or
 //! restart wipes ALL users, groups and pending envelopes. After a
 //! wipe the usernames are free again, so re-registering "works" as a
 //! brand-new empty account and search finds nobody.
 //!
 //! THE FIX (free, no card, no DB-layer rewrite): after every register
-//! and once an hour, the whole `buraq.db` file is encrypted with
+//! and once an hour, the whole `tabut.db` file is encrypted with
 //! AES-256-GCM and pushed to ONE private GitHub repo as
 //! `buraq.db.enc` (GitHub Contents API). On boot, if the local DB is
 //! missing or has zero users, the backup is downloaded, decrypted

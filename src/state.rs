@@ -20,7 +20,7 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
         let database_path =
-            std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/buraq.db".to_string());
+            std::env::var("DATABASE_PATH").unwrap_or_else(|_| "data/tabut.db".to_string());
         let media_dir = PathBuf::from(
             std::env::var("MEDIA_DIR").unwrap_or_else(|_| "data/media".to_string()),
         );

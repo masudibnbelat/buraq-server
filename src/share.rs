@@ -136,7 +136,7 @@ pub async fn create_share(
     )?;
     db::touch_last_active(&db, &host_user_id)?;
     tracing::info!(room_id = %room_id, kind = %kind, "share session created");
-    // DB BACKUP (v0.6.4): the share session lives in signal.db, and
+    // DB BACKUP (v0.6.4): the share session lives in tabut.db, and
     // the DB is backed up on register / hourly / shutdown only — a
     // session created after the last backup was LOST on any Render
     // restart/redeploy, so the link 404'd as "invalid or expired"
