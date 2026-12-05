@@ -449,9 +449,12 @@ pub async fn set_username(
 
 /// Avatar uploads are small on purpose: a square-ish JPEG/PNG/WebP
 /// up to 512 KB, stored at <MEDIA_DIR>/avatars/<user_id>.jpg|.png|
-/// .webp and served publicly. The client should crop/resize before
-/// uploading. WebP accepted since 0.6.15 (the app sends WebP first
-/// since 1.6.5, with a JPEG fallback for older servers).
+/// .webp|.tpe and served publicly. The client should crop/resize
+/// before uploading. WebP accepted since 0.6.15 (the app sends
+/// WebP first since 1.6.5, with a JPEG fallback for older
+/// servers). Encrypted photos (app 2.3.0, server 1.1.6) arrive as
+/// `application/octet-stream` with the "TPE1" magic and are stored
+/// as .tpe — the server never sees the photo.
 pub const AVATAR_MAX_BYTES: usize = 512 * 1024;
 
 pub async fn upload_avatar(
@@ -483,12 +486,24 @@ pub async fn upload_avatar(
         .next()
         .unwrap_or("")
         .trim();
+    // v1.1.6 (photo E2EE): an encrypted photo arrives as
+    // `application/octet-stream` with the "TPE1" magic — the
+    // server stores the ciphertext opaquely and never sees the
+    // photo. Stored as <user_id>.tpe, served as octet-stream.
+    // Anything else with that content type is still rejected.
+    let is_encrypted = content_type == "application/octet-stream"
+        && body.len() >= 4
+        && body[0] == b'T'
+        && body[1] == b'P'
+        && body[2] == b'E'
+        && body[3] == b'1';
     let ext = match content_type {
         "image/jpeg" => "jpg",
         "image/png" => "png",
         // v0.6.15: WebP avatars — the app sends WebP first since
         // 1.6.5. Extension "webp", stored as <user_id>.webp.
         "image/webp" => "webp",
+        "application/octet-stream" if is_encrypted => "tpe",
         _ => {
             return Err(ApiError::bad_request(
                 "avatar must be image/jpeg, image/png or image/webp",
@@ -499,6 +514,8 @@ pub async fn upload_avatar(
         return Err(ApiError::bad_request("avatar too large (max 512 KB)"));
     }
     // Sniff the magic bytes — the header alone is not proof.
+    // (Encrypted photos carry their own "TPE1" magic, checked
+    // above — no image sniffing applies to them.)
     let is_jpeg =
         body.len() >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF;
     let is_png = body.len() >= 4
@@ -516,9 +533,10 @@ pub async fn upload_avatar(
         && body[9] == b'E'
         && body[10] == b'B'
         && body[11] == b'P';
-    if (ext == "jpg" && !is_jpeg)
-        || (ext == "png" && !is_png)
-        || (ext == "webp" && !is_webp)
+    if ext != "tpe"
+        && ((ext == "jpg" && !is_jpeg)
+            || (ext == "png" && !is_png)
+            || (ext == "webp" && !is_webp))
     {
         return Err(ApiError::bad_request("not a JPEG, PNG or WebP image"));
     }
@@ -533,7 +551,7 @@ pub async fn upload_avatar(
     // behind (<user_id>.jpg next to the new <user_id>.webp) —
     // remove the other extensions so no orphan avatar is kept
     // on disk (or resurrected by a backup restore).
-    for old_ext in ["jpg", "png", "webp"] {
+    for old_ext in ["jpg", "png", "webp", "tpe"] {
         if old_ext != ext {
             let _ = std::fs::remove_file(dir.join(format!("{user_id}.{old_ext}")));
         }
@@ -597,10 +615,15 @@ pub async fn get_avatar(
             .ok_or_else(|| ApiError::not_found("no avatar"))?;
         // v0.6.15: WebP avatars are served as image/webp — the
         // old fallthrough returned image/jpeg for a .webp file.
+        // v1.1.6: encrypted photos (.tpe) are served as opaque
+        // bytes — the app decrypts them, the server never sees
+        // the photo.
         let ct = if rel.ends_with(".webp") {
             "image/webp"
         } else if rel.ends_with(".png") {
             "image/png"
+        } else if rel.ends_with(".tpe") {
+            "application/octet-stream"
         } else {
             "image/jpeg"
         };
@@ -1457,10 +1480,27 @@ pub async fn get_group(
 /// Validate an image upload (group photo — same rules as a
 /// profile avatar: JPEG / PNG / WebP by content type AND magic
 /// bytes, max 512 KB). Returns the extension to store it under.
+/// v1.1.6 (photo E2EE): an encrypted photo arrives as
+/// `application/octet-stream` with the "TPE1" magic — stored as
+/// .tpe, served as opaque bytes, never inspected.
 fn image_ext_for_upload(
     content_type: &str,
     body: &[u8],
 ) -> Result<&'static str, ApiError> {
+    // Encrypted photos carry their own magic — checked before
+    // any image sniffing.
+    let is_encrypted = content_type == "application/octet-stream"
+        && body.len() >= 4
+        && body[0] == b'T'
+        && body[1] == b'P'
+        && body[2] == b'E'
+        && body[3] == b'1';
+    if is_encrypted {
+        if body.len() > AVATAR_MAX_BYTES {
+            return Err(ApiError::bad_request("photo too large (max 512 KB)"));
+        }
+        return Ok("tpe");
+    }
     let ext = match content_type {
         "image/jpeg" => "jpg",
         "image/png" => "png",
@@ -1533,7 +1573,7 @@ pub async fn upload_group_photo(
         .map_err(|_| ApiError::internal("could not save group photo"))?;
     // A re-upload in a different format leaves the old file
     // behind — remove the other extensions (same as avatars).
-    for old_ext in ["jpg", "png", "webp"] {
+    for old_ext in ["jpg", "png", "webp", "tpe"] {
         if old_ext != ext {
             let _ = std::fs::remove_file(dir.join(format!("{group_id}.{old_ext}")));
         }
@@ -1629,6 +1669,9 @@ pub async fn get_group_photo(
             "image/webp"
         } else if rel.ends_with(".png") {
             "image/png"
+        } else if rel.ends_with(".tpe") {
+            // v1.1.6: encrypted group photo — opaque bytes.
+            "application/octet-stream"
         } else {
             "image/jpeg"
         };

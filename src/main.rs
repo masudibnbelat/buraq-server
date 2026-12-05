@@ -22,6 +22,7 @@ mod handlers;
 mod keys;
 mod livekit;
 mod media;
+mod prekeys;
 mod ratelimit;
 mod recovery;
 mod share;
@@ -68,6 +69,7 @@ async fn main() {
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
     stories::ensure_story_tables(&conn).expect("failed to create story tables");
     keys::ensure_identity_keys_table(&conn).expect("failed to create identity_keys table");
+    prekeys::ensure_prekeys_table(&conn).expect("failed to create prekeys table");
     share::init_share_tables(&conn).expect("failed to init share tables");
     recovery::init_recovery_secret_column(&conn).expect("failed to add recovery secret column");
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
@@ -266,6 +268,13 @@ async fn main() {
         // The server only stores and serves them — never crypto.
         .route("/keys", post(keys::upload_key))
         .route("/keys/:username", get(keys::fetch_key))
+        // X3DH prekeys (v1.1.7): the Double Ratchet's first
+        // message is rooted in the receiver's prekey bundle, not
+        // just the static key. The static /prekeys/me route must
+        // be registered before the dynamic :username one.
+        .route("/prekeys", post(prekeys::upload_prekeys))
+        .route("/prekeys/me", get(prekeys::my_prekeys))
+        .route("/prekeys/:username", get(prekeys::fetch_bundle))
         .route("/stories/:id/thumb", get(stories::get_story_thumb))
         .route("/stories/:id", axum::routing::delete(stories::delete_story))
         .route("/share/create", post(share::create_share))

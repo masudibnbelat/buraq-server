@@ -384,6 +384,97 @@ pub fn get_identity_key(
     .optional()
 }
 
+// ---------------------------------------------------------------------------
+// X3DH prekeys (v1.1.7)
+// ---------------------------------------------------------------------------
+
+/// Delete a user's whole prekey set (signed + one-time). Used
+/// when a new signed prekey is uploaded — a new identity session
+/// means the old one-time keys are dead.
+pub fn delete_prekeys(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM prekeys WHERE user_id = ?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+/// Insert a prekey (or replace the same id — a reinstall re-uploads
+/// ids 1..n with fresh keys).
+pub fn upsert_prekey(
+    conn: &Connection,
+    user_id: &str,
+    kind: &str,
+    key_id: i64,
+    public_key: &str,
+    created_at: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO prekeys (user_id, kind, key_id, public_key, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id, kind, key_id) DO UPDATE SET
+             public_key = excluded.public_key,
+             created_at = excluded.created_at",
+        params![user_id, kind, key_id, public_key, created_at],
+    )?;
+    Ok(())
+}
+
+/// The user's signed prekey (id, public key), if one was uploaded.
+pub fn get_signed_prekey(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<(i64, String)>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT key_id, public_key FROM prekeys
+         WHERE user_id = ?1 AND kind = 'signed' LIMIT 1",
+        params![user_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+/// How many one-time prekeys a user has left.
+pub fn count_onetime_prekeys(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM prekeys WHERE user_id = ?1 AND kind = 'onetime'",
+        params![user_id],
+        |row| row.get(0),
+    )
+}
+
+/// Take (and delete) the OLDEST one-time prekey — the fetch
+/// consumes it, so two senders never get the same one. The caller
+/// holds the DB lock, so the select + delete are atomic.
+pub fn take_onetime_prekey(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<(i64, String)>, rusqlite::Error> {
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT key_id, public_key FROM prekeys
+             WHERE user_id = ?1 AND kind = 'onetime'
+             ORDER BY key_id ASC LIMIT 1",
+            params![user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, _)) = &found {
+        conn.execute(
+            "DELETE FROM prekeys
+             WHERE user_id = ?1 AND kind = 'onetime' AND key_id = ?2",
+            params![user_id, id],
+        )?;
+    }
+    Ok(found)
+}
+
 /// Recovery-words hash for a user id (the Argon2id hash of the
 /// normalised 1-3 words, stored in users.recovery_secret_hash —
 /// the column name is from the earlier "secret" naming; the value
