@@ -896,9 +896,9 @@ pub async fn send_group_message(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = require_auth(&state, &headers, &query)?;
     let text = req.text.trim().to_string();
-    if text.is_empty() || text.chars().count() > 5000 {
+    if text.is_empty() || text.chars().count() > 100000 {
         return Err(ApiError::bad_request(
-            "text must be 1..=5000 characters",
+            "text must be 1..=100000 characters",
         ));
     }
     // Membership + sender name + member ids, in one db lock.

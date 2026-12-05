@@ -19,6 +19,7 @@ mod delivery;
 mod errors;
 mod fcm;
 mod handlers;
+mod keys;
 mod livekit;
 mod media;
 mod ratelimit;
@@ -66,6 +67,7 @@ async fn main() {
     backup::maybe_restore(&config, &backup_cfg).await;
     let conn = db::init_db(&config.database_path).expect("failed to open SQLite database");
     stories::ensure_story_tables(&conn).expect("failed to create story tables");
+    keys::ensure_identity_keys_table(&conn).expect("failed to create identity_keys table");
     share::init_share_tables(&conn).expect("failed to init share tables");
     recovery::init_recovery_secret_column(&conn).expect("failed to add recovery secret column");
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
@@ -259,6 +261,11 @@ async fn main() {
         .route("/stories/:id/view", post(stories::view_story))
         .route("/stories/:id/viewers", get(stories::list_viewers))
         .route("/stories/:id/media", get(stories::get_story_media))
+        // E2EE identity-key directory (v1.1.4): the app's 1-1
+        // message E2EE publishes/fetches X25519 public keys here.
+        // The server only stores and serves them — never crypto.
+        .route("/keys", post(keys::upload_key))
+        .route("/keys/:username", get(keys::fetch_key))
         .route("/stories/:id/thumb", get(stories::get_story_thumb))
         .route("/stories/:id", axum::routing::delete(stories::delete_story))
         .route("/share/create", post(share::create_share))

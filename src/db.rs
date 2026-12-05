@@ -37,6 +37,10 @@
 //!   group_members: (group_id, user_id) — PRIMARY KEY(group_id,
 //!             user_id). Empty groups (zero members) are deleted by
 //!             delete_inactive_users.
+//!   identity_keys: user_id (PRIMARY KEY), public_key (base64
+//!             X25519, 32 bytes), updated_at. The E2EE key directory
+//!             (v1.1.4, see keys.rs) — the server stores public keys
+//!             only, never private keys, never crypto.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -341,6 +345,41 @@ pub fn get_user_by_id(conn: &Connection, id: &str) -> Result<Option<User>, rusql
          FROM users WHERE id = ?1",
         params![id],
         row_to_user,
+    )
+    .optional()
+}
+
+/// Upsert an X25519 identity public key for a user id (v1.1.4,
+/// E2EE key directory — see keys.rs). The server stores the key
+/// only; it never does crypto. The key is stored exactly as the
+/// client uploaded it (base64, validated to 32 bytes by the
+/// handler before it gets here).
+pub fn upsert_identity_key(
+    conn: &Connection,
+    user_id: &str,
+    public_key: &str,
+    updated_at: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO identity_keys (user_id, public_key, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id) DO UPDATE SET
+             public_key = excluded.public_key,
+             updated_at = excluded.updated_at",
+        params![user_id, public_key, updated_at],
+    )?;
+    Ok(())
+}
+
+/// Identity public key for a user id, if one was uploaded (v1.1.4).
+pub fn get_identity_key(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT public_key FROM identity_keys WHERE user_id = ?1",
+        params![user_id],
+        |row| row.get(0),
     )
     .optional()
 }
