@@ -7,6 +7,7 @@
 //!   POST   /stories/:id/view        record a view (idempotent)
 //!   GET    /stories/:id/viewers     author only
 //!   GET    /stories/:id/media       story media bytes (NOT download-once)
+//!   GET    /stories/:id/thumb       360px JPEG thumb for the grid (v1.1.3)
 //!   DELETE /stories/:id             author only
 //!
 //! Rules enforced HERE, never left to the client:
@@ -62,6 +63,108 @@ use std::collections::HashMap;
 
 pub const STORY_TTL_SECS: i64 = 24 * 60 * 60; // 24 hours
 pub const STORY_TEXT_MAX_CHARS: usize = 200;
+
+/// Longest side of a story thumbnail, in px (v1.1.3).
+pub const STORY_THUMB_MAX_PX: u32 = 360;
+/// Longest side of the stored full photo, in px (v1.1.3).
+pub const STORY_FULL_MAX_PX: u32 = 960;
+/// JPEG quality for both derivatives.
+const STORY_DERIVATIVE_QUALITY: u8 = 70;
+
+fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    img.write_with_encoder(encoder).ok()?;
+    Some(buf)
+}
+
+/// Photo derivatives (v1.1.3). Returns (full_bytes, thumb_bytes).
+///
+/// The feed grid used to download the WHOLE photo per card, so on
+/// the user's ~3 KB/s mobile data every story thumb spun forever
+/// and the viewer crawled. Now the server makes the small versions
+/// ONCE, at post time:
+///   * thumb: longest side 360 px, JPEG q70 — ~20-40 KB, what the
+///     grid downloads (about 10 s at 3 KB/s instead of minutes).
+///   * full: longest side capped at 960 px, JPEG q70 — used only
+///     when smaller than the original, so a WebP original that is
+///     already smaller stays untouched.
+/// GIFs are never re-encoded (the animation would die): the full
+/// stays the original and only the thumb is made (first frame).
+/// Any failure (undecodable bytes, absurd dimensions) returns the
+/// original with no thumb — derivatives must never fail a post.
+fn make_photo_derivatives(bytes: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let decoded = match image::load_from_memory(bytes) {
+        Ok(img) => img,
+        Err(_) => return (bytes.to_vec(), None),
+    };
+    // A 64 MP original would eat ~256 MB decoded on a 512 MB
+    // Render free instance — skip derivatives for absurd sizes.
+    if decoded.width() > 4000 || decoded.height() > 4000 {
+        return (bytes.to_vec(), None);
+    }
+    let thumb = {
+        let t = decoded.thumbnail(STORY_THUMB_MAX_PX, STORY_THUMB_MAX_PX);
+        encode_jpeg(&t, STORY_DERIVATIVE_QUALITY).filter(|b| b.len() < bytes.len())
+    };
+    let is_gif = image::guess_format(bytes).ok() == Some(image::ImageFormat::Gif);
+    let full = if is_gif || (decoded.width() <= STORY_FULL_MAX_PX && decoded.height() <= STORY_FULL_MAX_PX) {
+        bytes.to_vec()
+    } else {
+        let r = decoded.thumbnail(STORY_FULL_MAX_PX, STORY_FULL_MAX_PX);
+        match encode_jpeg(&r, STORY_DERIVATIVE_QUALITY) {
+            Some(b) if b.len() < bytes.len() => b,
+            _ => bytes.to_vec(),
+        }
+    };
+    (full, thumb)
+}
+
+/// Boot backfill (v1.1.3): photo stories posted before thumbs
+/// existed get a thumb generated from the stored full file, so
+/// the grid shows them without waiting for a re-post. Runs once
+/// at boot, after the public-story purge; never fails the boot —
+/// every error is skipped silently (a missing thumb just means
+/// the grid falls back to the full photo).
+pub fn backfill_story_thumbs(conn: &Connection, media_dir: &std::path::Path) {
+    let rows: Vec<(String, String)> = match conn
+        .prepare(
+            "SELECT id, media_path FROM stories \
+             WHERE kind = 'photo' AND media_path IS NOT NULL",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|mapped| mapped.collect::<Result<Vec<_>, _>>())
+        }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "story thumb backfill: could not list stories");
+            return;
+        }
+    };
+    let dir = media_dir.join("stories");
+    let mut made = 0usize;
+    for (id, media_path) in rows {
+        let thumb_path = dir.join(format!("{id}_thumb.bin"));
+        if thumb_path.exists() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(media_dir.join(&media_path)) else {
+            continue;
+        };
+        let (_, thumb) = make_photo_derivatives(&bytes);
+        if let Some(t) = thumb {
+            if std::fs::write(&thumb_path, &t).is_ok() {
+                made += 1;
+            }
+        }
+    }
+    if made > 0 {
+        tracing::info!(stories = made, "backfilled story thumbnails");
+    }
+}
 
 /// DDL for the story tables. Called once at startup (coordinator
 /// patch: in `main.rs`, right after `db::init_db`) — also safe to
@@ -395,8 +498,21 @@ pub async fn create_story(
         let dir = state.media_dir.join("stories");
         std::fs::create_dir_all(&dir)
             .map_err(|_| ApiError::internal("could not create stories directory"))?;
-        std::fs::write(dir.join(format!("{story_id}.bin")), &bytes)
-            .map_err(|_| ApiError::internal("could not store story media"))?;
+        // v1.1.3: photo derivatives — a 360px thumb for the grid
+        // plus a 960px-capped full file (see make_photo_derivatives).
+        // Derivatives never fail the post: undecodable bytes are
+        // stored as-is with no thumb.
+        if kind == "photo" {
+            let (full, thumb) = make_photo_derivatives(&bytes);
+            std::fs::write(dir.join(format!("{story_id}.bin")), &full)
+                .map_err(|_| ApiError::internal("could not store story media"))?;
+            if let Some(t) = thumb {
+                let _ = std::fs::write(dir.join(format!("{story_id}_thumb.bin")), &t);
+            }
+        } else {
+            std::fs::write(dir.join(format!("{story_id}.bin")), &bytes)
+                .map_err(|_| ApiError::internal("could not store story media"))?;
+        }
         let _ = std::fs::remove_file(&src);
         let db = state.db.lock().await;
         db::delete_media(&db, media_id)?;
@@ -578,6 +694,47 @@ pub async fn get_story_media(
         .map_err(|e| ApiError::internal(format!("cannot build response: {e}")))
 }
 
+/// Thumbnail for a photo story (v1.1.3): the 360px JPEG the feed
+/// grid downloads instead of the full photo. Same auth + audience
+/// + expiry checks as the full media; 404 when the story has no
+/// thumb (posted before thumbs, or undecodable bytes) — the app
+/// then falls back to the full media.
+pub async fn get_story_thumb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Path(story_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let now = chrono::Utc::now().timestamp();
+    {
+        let db = state.db.lock().await;
+        let story = get_story(&db, &story_id)?
+            .ok_or_else(|| ApiError::not_found("no such story"))?;
+        if story.expires_at <= now {
+            return Err(ApiError::not_found("story has expired"));
+        }
+        if !can_view(&db, &story, &user_id)? {
+            return Err(ApiError::forbidden("this story is not shared with you"));
+        }
+        if story.media_path.is_none() {
+            return Err(ApiError::not_found("text stories have no media"));
+        }
+    };
+    let bytes = std::fs::read(
+        state
+            .media_dir
+            .join("stories")
+            .join(format!("{story_id}_thumb.bin")),
+    )
+    .map_err(|_| ApiError::not_found("this story has no thumbnail"))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError::internal(format!("cannot build response: {e}")))
+}
+
 pub async fn delete_story(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -606,5 +763,12 @@ pub async fn delete_story(
     if let Some(rel) = media_path {
         let _ = std::fs::remove_file(state.media_dir.join(rel));
     }
+    // v1.1.3: the thumb sits next to the full file.
+    let _ = std::fs::remove_file(
+        state
+            .media_dir
+            .join("stories")
+            .join(format!("{story_id}_thumb.bin")),
+    );
     Ok(Json(json!({ "deleted": true })))
 }

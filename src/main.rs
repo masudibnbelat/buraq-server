@@ -91,10 +91,21 @@ async fn main() {
                 let _ = std::fs::remove_file(
                     config.media_dir.join("stories").join(format!("{id}.bin")),
                 );
+                let _ = std::fs::remove_file(
+                    config
+                        .media_dir
+                        .join("stories")
+                        .join(format!("{id}_thumb.bin")),
+                );
             }
         }
         Err(e) => tracing::error!(error = %e, "public-story purge failed"),
     }
+
+    // v1.1.3: backfill thumbnails for photo stories posted before
+    // thumbs existed — the grid then shows them without waiting
+    // for a re-post. Never fails the boot.
+    stories::backfill_story_thumbs(&conn, &config.media_dir);
 
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
@@ -151,6 +162,7 @@ async fn main() {
                         Ok(ids) => {
                             for id in ids {
                                 let _ = std::fs::remove_file(janitor.media_dir.join("stories").join(format!("{id}.bin")));
+                                let _ = std::fs::remove_file(janitor.media_dir.join("stories").join(format!("{id}_thumb.bin")));
                             }
                         }
                         Err(e) => tracing::error!(error = %e, "janitor story cleanup failed"),
@@ -247,6 +259,7 @@ async fn main() {
         .route("/stories/:id/view", post(stories::view_story))
         .route("/stories/:id/viewers", get(stories::list_viewers))
         .route("/stories/:id/media", get(stories::get_story_media))
+        .route("/stories/:id/thumb", get(stories::get_story_thumb))
         .route("/stories/:id", axum::routing::delete(stories::delete_story))
         .route("/share/create", post(share::create_share))
         .route("/share/join", post(share::join_share))
