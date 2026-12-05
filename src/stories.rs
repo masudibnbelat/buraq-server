@@ -154,7 +154,12 @@ pub fn backfill_story_thumbs(conn: &Connection, media_dir: &std::path::Path) {
         let Ok(bytes) = std::fs::read(media_dir.join(&media_path)) else {
             continue;
         };
-        let (_, thumb) = make_photo_derivatives(&bytes);
+        let (full, thumb) = make_photo_derivatives(&bytes);
+        // Old stories also get the 960px-capped full file, so the
+        // viewer opens fast for them too — not just the grid.
+        if full.len() < bytes.len() {
+            let _ = std::fs::write(media_dir.join(&media_path), &full);
+        }
         if let Some(t) = thumb {
             if std::fs::write(&thumb_path, &t).is_ok() {
                 made += 1;
