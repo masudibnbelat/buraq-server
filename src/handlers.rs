@@ -1833,3 +1833,54 @@ pub async fn group_invite_page(
     };
     Html(page)
 }
+
+/// Profile invite page (v1.1.1): `GET /invite/:username` — the
+/// https link every profile QR now encodes. Modelled on
+/// [group_invite_page]: an invalid username gets a plain page,
+/// a real user gets their name + an "Open in Tabut" button that
+/// deep-links `tabut://user/<username>` into the app's profile.
+/// Public — no auth, same as the group invite page. The button
+/// colour is the current app blue (#0079FF, v2.0.3).
+pub async fn user_invite_page(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Html<String> {
+    let user = {
+        let db = state.db.lock().await;
+        db::get_user_by_username(&db, &username.to_lowercase()).ok().flatten()
+    };
+    let page = match user {
+        None => format!(
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabut — Invalid invite</title>
+<style>body{{background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}}main{{text-align:center;padding:24px;max-width:420px}}h1{{font-size:22px}}p{{color:#aaa;line-height:1.5}}</style>
+</head><body><main><h1>This invite link is invalid</h1>
+<p>No Tabut user with that name exists. Ask them for a fresh invite link, or scan their QR code in the Tabut app.</p></main></body></html>"#
+        ),
+        Some(u) => {
+            let name = html_escape(
+                u.display_name.as_deref().unwrap_or("").trim(),
+            );
+            let shown = if name.is_empty() {
+                html_escape(&u.username)
+            } else {
+                name
+            };
+            let uname = html_escape(&u.username);
+            format!(
+                r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabut — Chat with {shown}</title>
+<style>body{{background:#111;color:#eee;font-family:system-ui,sans-serif;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}}main{{text-align:center;padding:24px;max-width:420px}}h1{{font-size:24px;margin:8px 0 4px}}p{{color:#aaa;line-height:1.5}}a.btn{{display:inline-block;margin-top:20px;padding:14px 28px;border-radius:999px;background:#0079FF;color:#fff;text-decoration:none;font-weight:700;font-size:17px}}small{{display:block;margin-top:16px;color:#777}}</style>
+</head><body><main><div style="font-size:13px;letter-spacing:2px;color:#888">TABUT PROFILE INVITE</div>
+<h1>{shown}</h1><p>@{uname}</p>
+<a class="btn" href="tabut://user/{uname}">Open in Tabut</a>
+<small>Tap the button above — Tabut opens their profile.<br>Or open Tabut and scan their QR code instead.</small></main></body></html>"#,
+                shown = shown,
+                uname = uname,
+            )
+        }
+    };
+    Html(page)
+}

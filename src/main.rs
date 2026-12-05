@@ -19,6 +19,7 @@ mod delivery;
 mod errors;
 mod fcm;
 mod handlers;
+mod livekit;
 mod media;
 mod ratelimit;
 mod recovery;
@@ -228,6 +229,10 @@ async fn main() {
             post(handlers::join_group_via_invite),
         )
         .route("/invite-group/:code", get(handlers::group_invite_page))
+        // v1.1.1: profile invite page — the https link every QR
+        // encodes now (`/invite/<username>`), modelled on the
+        // group invite page above.
+        .route("/invite/:username", get(handlers::user_invite_page))
         .route("/recovery/start", post(handlers::recovery_start))
         .route(
             "/recovery/verify-phrase",
@@ -246,6 +251,12 @@ async fn main() {
         .route("/share/create", post(share::create_share))
         .route("/share/join", post(share::join_share))
         .route("/share/revoke", post(share::revoke_share))
+        // LiveKit share tokens (v1.1.2): screen / camera share
+        // rides LiveKit Cloud (SFU) now, not P2P. The app asks for
+        // a token with the share password; the browser viewer asks
+        // without login, password only.
+        .route("/livekit/share-token", post(livekit::share_token))
+        .route("/livekit/web-token", get(livekit::web_share_token))
         // Browser viewer (v0.6.5): GET /share/:roomId serves the
         // watch page, /share/info validates the link, /share/ws is
         // the anonymous signalling socket. No login needed — the

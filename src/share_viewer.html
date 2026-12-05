@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Tabut — Live Share</title>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
 <style>
   /* v0.6.7 LAYOUT CORRECTION — v0.6.6 went too far the other
      way: object-fit: cover at 100% x 100% stretched/cropped a
@@ -345,31 +346,25 @@
     if (!document.hidden) tryPlayAudio();
   });
 
-  var ICE_SERVERS = [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun.cloudflare.com:3478" },
-    { urls: "stun:stun1.l.google.com:19302" },
-    { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turns:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turn:openrelay.metered.ca:80?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turn:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" }
-  ];
-
-  var pc = null, ws = null, pendingIce = [], remoteDescSet = false;
-  var trackSeen = false, offerSeen = false, ended = false, watchTimer = null;
-  var disconnectTimer = null;
-  // v1.0.7 — AUTO-RECONNECT: a network drop (Wi-Fi off in a
-  // power cut → mobile data on) used to end the share after a
-  // 5 s grace. Now a disconnect shows "Reconnecting…" and
-  // spends an ICE restart; if ICE never recovers (~30 s) the
-  // page re-joins the room (fresh WS + fresh PC) with backoff
-  // — the share link/session stays alive across the drop.
-  var reconnectTimer = null;
-  var reconnectAttempts = 0;
-  var iceRestartTried = false;
+  // v1.1.2 — LIVEKIT ENGINE: the share rides LiveKit Cloud (an
+  // SFU) now, not peer-to-peer WebRTC. The app host publishes to
+  // a LiveKit room; this page joins the same room as a viewer.
+  // E2EE is ON: the shared key is the link password itself
+  // (ExternalE2EEKeyProvider.setSharedKey), so even LiveKit
+  // cannot decrypt the media. The LiveKit JS client loads from
+  // the jsdelivr CDN (script tag in <head>); without it the page
+  // cannot play and says so plainly. The token comes from
+  // GET /livekit/web-token (password in the query, same as
+  // /share/info — no login needed, the password is the only
+  // credential). No signalling socket any more: LiveKit handles
+  // connect + reconnect internally.
+  var lkRoom = null, hostUsername = "";
+  var trackSeen = false, ended = false, watchTimer = null;
+  var reconnectTimer = null, reconnectAttempts = 0;
   var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
   var meterBars = [];
+  var localCamPub = null;
+  var camOn = false, micOn = false;
 
   // v0.6.16: level-meter bars (24). Built once; the AnalyserNode
   // drives their heights when available, otherwise they stay flat
@@ -466,21 +461,16 @@
     if (ended) return;
     ended = true;
     if (watchTimer) clearTimeout(watchTimer);
-    if (disconnectTimer) clearTimeout(disconnectTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    // v0.6.6: a frozen last frame is the bug — clearing srcObject
-    // is what actually removes it. The old code did this too, but
-    // only on paths that ever fired (share-bye / ws close); the
-    // host dying silently never fired any of them. Now the
-    // disconnect watchdog + track-ended handler below also land
-    // here, and the server pushes share-bye on revoke AND on a
-    // dead host socket, so every end path clears the frame.
-    if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+    // v1.1.2: leave the LiveKit room (disconnect stops our
+    // published camera/mic too). A frozen last frame is the bug
+    // — clearing srcObject is what actually removes it.
+    if (lkRoom) { try { lkRoom.disconnect(); } catch (e) {} lkRoom = null; }
     video.srcObject = null;
     video.load();
     audio.srcObject = null;
     audio.load();
+    localVideo.srcObject = null;
     micStage.classList.remove("on");
     muteBtn.style.display = "none";
     stopMeter();
@@ -493,86 +483,10 @@
     center.appendChild(btn);
   }
 
-  function wsUrl() {
-    var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
-    return proto + window.location.host + "/share/ws?room=" +
-      encodeURIComponent(room) + "&pwd=" + encodeURIComponent(pwd);
-  }
-  function sendSignal(payload) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "signal", payload: payload }));
-    }
-  }
-  function flushIce() {
-    if (!pc || !pendingIce.length) return;
-    var queued = pendingIce.splice(0);
-    queued.forEach(function (c) {
-      pc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {});
-    });
-  }
-  // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
-  // sharer (off by default). First tap captures (permission
-  // prompt then, not on join); later taps just enable/disable
-  // the track. A new track means a re-offer, which the host
-  // answers (share-answer below); the host's PiP follows the
-  // share-viewer-media signal.
-  var localCamStream = null, localMicStream = null;
-  var camOn = false, micOn = false;
-  function updateViewerButtons() {
-    camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
-    camBtn.classList.toggle("on", camOn);
-    micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
-    micBtn.classList.toggle("on", micOn);
-    localVideo.classList.toggle("on", camOn && !!localCamStream);
-  }
-  function sendViewerMedia() {
-    sendSignal({ kind: "share-viewer-media", room_id: room, camera: camOn, mic: micOn });
-  }
-  async function renegotiate() {
-    if (!pc) return;
-    try {
-      var offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      sendSignal({ kind: "share-offer", room_id: room, sdp: offer });
-    } catch (e) {}
-  }
-  camBtn.addEventListener("click", async function () {
-    if (!pc) return;
-    if (!camOn && !localCamStream) {
-      try {
-        localCamStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false
-        });
-        localCamStream.getVideoTracks().forEach(function (t) { pc.addTrack(t, localCamStream); });
-        localVideo.srcObject = localCamStream;
-        localVideo.play().catch(function () {});
-        await renegotiate();
-      } catch (e) { return; }
-    }
-    camOn = !camOn;
-    if (localCamStream) localCamStream.getVideoTracks().forEach(function (t) { t.enabled = camOn; });
-    updateViewerButtons();
-    sendViewerMedia();
-  });
-  micBtn.addEventListener("click", async function () {
-    if (!pc) return;
-    if (!micOn && !localMicStream) {
-      try {
-        localMicStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-        localMicStream.getAudioTracks().forEach(function (t) { pc.addTrack(t, localMicStream); });
-        await renegotiate();
-      } catch (e) { return; }
-    }
-    micOn = !micOn;
-    if (localMicStream) localMicStream.getAudioTracks().forEach(function (t) { t.enabled = micOn; });
-    updateViewerButtons();
-    sendViewerMedia();
-  });
   // v1.0.7 — AUTO-RECONNECT: "Reconnecting…" state (spinner +
-  // text, NOT the end state) while ICE restarts or the page
-  // re-joins. The stream resuming (showVideo/showAudio) or
-  // the PC reporting connected hides it again.
+  // text, NOT the end state) while LiveKit reconnects or the
+  // page re-joins. The stream resuming (showVideo/showAudio)
+  // hides it again.
   function showReconnecting() {
     if (ended) return;
     showState("Reconnecting…", "Your network changed — the share will resume when it comes back.", true);
@@ -585,27 +499,11 @@
     else showVideo();
   }
 
-  // v1.0.7 — AUTO-RECONNECT: ICE restart on the same PC (the
-  // host answers the re-offer). Single-use per drop — a second
-  // failure falls through to the full re-join below.
-  async function iceRestart() {
-    if (!pc || ended || iceRestartTried) return false;
-    iceRestartTried = true;
-    try {
-      var offer = await pc.createOffer({ iceRestart: true });
-      await pc.setLocalDescription(offer);
-      sendSignal({ kind: "share-offer", room_id: room, sdp: offer });
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  // v1.0.7 — AUTO-RECONNECT: full re-join (fresh WS + fresh
-  // PC) when ICE never recovers. Backoff 1.5 s, 3 s, 6 s,
-  // 10 s, … capped at ~12 attempts; share-bye / an invalid
-  // session stops the loop (the session is really gone —
-  // showEnded already fired on those paths).
+  // v1.0.7 — AUTO-RECONNECT: full re-join (fresh token + fresh
+  // room) when LiveKit's own reconnect gives up. Backoff 1.5 s,
+  // 3 s, 6 s, 10 s, … capped at ~12 attempts; a real end (host
+  // stopped / link invalid) stops the loop — showEnded already
+  // fired on those paths.
   function scheduleRejoin() {
     if (ended) return;
     if (reconnectAttempts >= 12) {
@@ -621,264 +519,148 @@
     }, delay);
   }
 
-  // v0.6.6: the connection can die AFTER video started (host
-  // swiped away, network drop). The old handler only ended on
-  // "failed" AND only before any track arrived — after the first
-  // frame it ignored every state change, so the screen froze.
-  // v1.0.7: "disconnected" gets a 10 s grace (a brief blip
-  // recovers on its own), then the one ICE restart is spent;
-  // if the PC is still disconnected after the restart, the
-  // full re-join takes over.
-  function armDisconnectWatchdog() {
-    if (disconnectTimer) clearTimeout(disconnectTimer);
-    disconnectTimer = setTimeout(checkStillDisconnected, 10000);
+  function onTrackSubscribed(track, publication, participant) {
+    if (ended) return;
+    if (track.kind === LivekitClient.Track.Kind.Video) {
+      trackSeen = true;
+      if (watchTimer) clearTimeout(watchTimer);
+      track.attach(video);
+      video.play().catch(function () {});
+      showVideo();
+    } else if (track.kind === LivekitClient.Track.Kind.Audio) {
+      trackSeen = true;
+      if (watchTimer) clearTimeout(watchTimer);
+      track.attach(audio);
+      // v0.6.18: an audio track goes to the <audio> element
+      // only — the listening panel is for microphone sessions
+      // alone, or a mic track arriving mid-share would hide the
+      // video. Video behaviour is unchanged.
+      if (isMic) showAudio();
+      // v1.0.6: tryPlayAudio shows the tap-to-listen button
+      // for every kind when the browser blocks autoplay.
+      tryPlayAudio();
+    }
   }
-  function checkStillDisconnected() {
-    if (ended || !pc) return;
-    if (pc.connectionState !== "disconnected" && pc.connectionState !== "failed") return;
-    if (!iceRestartTried) {
-      iceRestart().then(function (ok) {
-        if (!ok) { scheduleRejoin(); return; }
-        // The restart is in flight — give it 10 s to re-pair.
-        armDisconnectWatchdog();
-      });
+  function onTrackUnsubscribed(track) {
+    try { track.detach(); } catch (e) {}
+  }
+
+  // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
+  // sharer (off by default). First tap captures (permission
+  // prompt then, not on join); later taps just enable/disable
+  // via LiveKit — no re-offer, no signal. The host's PiP
+  // follows the track events.
+  function updateViewerButtons() {
+    camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
+    camBtn.classList.toggle("on", camOn);
+    micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
+    micBtn.classList.toggle("on", micOn);
+    localVideo.classList.toggle("on", camOn && !!localCamPub);
+  }
+  camBtn.addEventListener("click", async function () {
+    if (!lkRoom || ended) return;
+    var turningOn = !camOn;
+    try {
+      var pub = await lkRoom.localParticipant.setCameraEnabled(turningOn);
+      if (turningOn && pub && pub.track) {
+        localCamPub = pub;
+        pub.track.attach(localVideo);
+        localVideo.play().catch(function () {});
+      } else if (!turningOn && localCamPub && localCamPub.track) {
+        localCamPub.track.detach();
+      }
+      camOn = turningOn;
+    } catch (e) { return; }
+    updateViewerButtons();
+  });
+  micBtn.addEventListener("click", async function () {
+    if (!lkRoom || ended) return;
+    var turningOn = !micOn;
+    try {
+      await lkRoom.localParticipant.setMicrophoneEnabled(turningOn);
+      micOn = turningOn;
+    } catch (e) { return; }
+    updateViewerButtons();
+  });
+
+  async function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (!window.LivekitClient) {
+      showEnded("Could not load the video player.", "Check your connection and reload the page.");
       return;
     }
-    scheduleRejoin();
-  }
-
-  // DIAG (mic bug, fourth round): direction of the m=audio
-  // section of an SDP object ({sdp, type}) — sendonly /
-  // sendrecv / recvonly / inactive, or none. Console tag:
-  // TABUT-SHARE.
-  function audioDir(sdp) {
-    if (!sdp || !sdp.sdp) return "none";
-    var lines = sdp.sdp.split(/\r?\n/);
-    var inAudio = false;
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i].trim();
-      if (line.indexOf("m=") === 0) {
-        if (inAudio) break;
-        inAudio = line.indexOf("m=audio") === 0;
-        continue;
-      }
-      if (!inAudio) continue;
-      if (line === "a=sendonly" || line === "a=sendrecv" ||
-          line === "a=recvonly" || line === "a=inactive") return line.slice(2);
+    if (reconnectAttempts === 0) {
+      showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
     }
-    return inAudio ? "sendrecv" : "none";
-  }
-
-  async function handleOffer(sdp) {
-    offerSeen = true;
-    if (!pc) return;
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(function () {
+      if (!trackSeen) showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+    }, 30000);
+    // Token first: the server checks the link password and mints
+    // a short-lived LiveKit token (no login — the password in the
+    // link is the only credential, same as /share/info above).
+    var tok;
     try {
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-      remoteDescSet = true;
-      flushIce();
-      // DIAG (mic bug, fourth round): direction of the offer
-      // actually applied, and of the answer sent back.
-      console.log("TABUT-SHARE offer applied audio=" + audioDir(sdp));
-      var answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      sendSignal({ kind: "share-answer", room_id: room, sdp: answer });
-      console.log("TABUT-SHARE answer sent audio=" + audioDir(answer));
-      // DIAG: one-shot RTP check 3 s later — proves whether
-      // audio bytes arrive at all.
-      setTimeout(function () {
-        if (!pc || ended) return;
-        pc.getStats().then(function (stats) {
-          var bytes = null;
-          stats.forEach(function (r) {
-            if (r.type === "inbound-rtp" && r.kind === "audio") bytes = r.bytesReceived;
-          });
-          console.log("TABUT-SHARE audio RTP received bytes=" + bytes);
-        }).catch(function () {});
-      }, 3000);
-      // v1.0.7 — re-join with my camera/mic on: the host's
-      // offer has no m-line for my tracks, so re-offer after
-      // the answer to get them negotiated (same as the
-      // two-way toggle path).
-      if (localCamStream || localMicStream) {
-        renegotiate();
-        sendViewerMedia();
+      var r = await fetch("/livekit/web-token?room=" + encodeURIComponent(room) +
+        "&p=" + encodeURIComponent(pwd));
+      if (!r.ok) throw new Error("token");
+      tok = await r.json();
+    } catch (e) {
+      showEnded("Could not join the share.", "The link may have ended.");
+      return;
+    }
+    hostUsername = tok.host_username || "";
+    // E2EE: the shared key is the link password itself — the app
+    // host derives the same key, so the media decrypts here and
+    // nowhere else (not even on LiveKit's servers).
+    var keyProvider;
+    try {
+      keyProvider = new LivekitClient.ExternalE2EEKeyProvider();
+      if (typeof keyProvider.setSharedKey === "function") {
+        await keyProvider.setSharedKey(pwd);
+      } else {
+        await keyProvider.setKey(pwd);
       }
     } catch (e) {
-      // v1.0.7: a mid-share re-offer failing (host turned the
-      // mic on late / ICE restart) must NOT end the share —
-      // the existing connection keeps working without the new
-      // track. Only the FIRST offer failure ends the join.
-      if (trackSeen) return;
-      showEnded("Could not join the share.", "Please ask the sharer to send a fresh link.");
+      showEnded("Could not start encryption.", "Try a newer browser.");
+      return;
     }
-  }
-
-  function connect() {
-    // v1.0.7 — re-join: close the old PC/WS first (handlers
-    // nulled so the old PC's "closed" event cannot end the
-    // new attempt), reset the per-attempt state, and re-add
-    // the two-way local tracks (my camera/mic, if on) to the
-    // fresh PC so they survive. trackSeen stays true — the
-    // stream was live before the drop, so the 30 s "sharer
-    // is offline" timer must not fire on a re-join.
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
-    if (pc) {
-      pc.onconnectionstatechange = null;
-      pc.onicecandidate = null;
-      pc.ontrack = null;
-      try { pc.close(); } catch (e) {}
-      pc = null;
-    }
-    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
-    pendingIce = [];
-    remoteDescSet = false;
-    offerSeen = false;
-    iceRestartTried = false;
-    pc = new RTCPeerConnection({
-      iceServers: ICE_SERVERS,
-      iceTransportPolicy: "all",
-      sdpSemantics: "unified-plan"
+    var roomObj = new LivekitClient.Room({
+      adaptiveStream: true,
+      dynacast: true,
+      e2ee: { keyProvider: keyProvider }
     });
-    // Receive-only: this tab never sends audio or video.
-    // v0.6.18: screen AND camera sessions can carry a mic audio
-    // track (off by default), so ask for both — a mic track
-    // that never comes costs nothing. Microphone sessions
-    // (old builds) ask for audio only.
-    if (isMic) {
-      try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
-    } else {
-      try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e) {}
-      try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
-    }
-    // v1.0.7 — my camera/mic survive a re-join (two-way
-    // viewer): re-add them to the fresh PC; they are
-    // negotiated by the re-offer in handleOffer after the
-    // host's first offer is answered.
-    if (localCamStream) localCamStream.getVideoTracks().forEach(function (t) { try { pc.addTrack(t, localCamStream); } catch (e) {} });
-    if (localMicStream) localMicStream.getAudioTracks().forEach(function (t) { try { pc.addTrack(t, localMicStream); } catch (e) {} });
-    pc.onicecandidate = function (ev) {
-      if (ev.candidate) {
-        sendSignal({
-          kind: "share-ice", room_id: room,
-          candidate: ev.candidate.toJSON()
-        });
-      }
-    };
-    pc.ontrack = function (ev) {
-      if (ev.streams && ev.streams[0]) {
-        trackSeen = true;
-        if (watchTimer) clearTimeout(watchTimer);
-        // v0.6.18: an audio track goes to the <audio> element
-        // only — the listening panel is for microphone sessions
-        // alone, or a mic track arriving mid-share would hide the
-        // video. Video behaviour is unchanged.
-        if (ev.track && ev.track.kind === "audio") {
-          audio.srcObject = ev.streams[0];
-          // DIAG (mic bug, fourth round): proves the remote
-          // audio track arrived and whether the element is
-          // actually playing it.
-          console.log("TABUT-SHARE remote audio track arrived, element paused=" + audio.paused);
-          if (isMic) showAudio();
-          // v1.0.6: tryPlayAudio shows the tap-to-listen button
-          // for every kind when the browser blocks autoplay.
-          tryPlayAudio();
-        } else {
-          video.srcObject = ev.streams[0];
-          video.play().catch(function () {});
-          showVideo();
-        }
-        // The sharer stopping the capture ends the track — that
-        // used to leave the last frame frozen on screen.
-        // v0.6.18: only a VIDEO track ending ends the share — an
-        // audio track ending just means the mic died or was
-        // stopped, and the video goes on.
-        if (ev.track) {
-          ev.track.onended = function () {
-            if (!ended && (isMic || ev.track.kind === "video")) {
-              showEnded("Share ended.", "The sharer stopped sharing.");
-            }
-          };
-        }
-      }
-    };
-    pc.onconnectionstatechange = function () {
-      if (!pc || ended) return;
-      if (pc.connectionState === "connected") {
-        if (disconnectTimer) clearTimeout(disconnectTimer);
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-        reconnectAttempts = 0;
-        iceRestartTried = false;
-        hideReconnecting();
-      } else if (pc.connectionState === "disconnected") {
-        // v1.0.7: the network dropped — show Reconnecting…
-        // and spend the one ICE restart after the 10 s grace;
-        // if ICE never recovers, the full re-join takes over.
-        showReconnecting();
-        armDisconnectWatchdog();
-      } else if (pc.connectionState === "failed") {
-        showReconnecting();
-        scheduleRejoin();
-      } else if (pc.connectionState === "closed") {
-        showEnded("Share ended.", "The connection to the sharer was lost.");
-      }
-    };
-
-    ws = new WebSocket(wsUrl());
-    ws.onopen = function () {
-      // The server forwards a share-join to the host app as soon as
-      // this socket opens, so the host offers without this tab
-      // having to say anything. No join frame is sent from here:
-      // a second join would make the host offer twice.
-      showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
-      watchTimer = setTimeout(function () {
-        if (!trackSeen) showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
-      }, 30000);
-    };
-    ws.onmessage = function (ev) {
-      var msg;
-      try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.type === "error") {
-        showEnded("Could not join the share.", msg.message || "The link may have ended.");
-        return;
-      }
-      if (msg.type !== "signal" || !msg.payload) return;
-      var p = msg.payload;
-      if (p.room_id && p.room_id !== room) return;
-      if (p.kind === "share-offer" && p.sdp) handleOffer(p.sdp);
-      else if (p.kind === "share-answer" && p.sdp) {
-        // v1.0.6 — two-way: the host's answer to my re-offer
-        // (I added my camera/mic). Apply it like the first
-        // answer; the host's video keeps flowing.
-        if (!pc) return;
-        pc.setRemoteDescription(new RTCSessionDescription(p.sdp)).then(function () {
-          remoteDescSet = true;
-          flushIce();
-        }).catch(function () {});
-      }
-      else if (p.kind === "share-ice" && p.candidate) {
-        if (!pc) return;
-        if (!remoteDescSet) { pendingIce.push(p.candidate); return; }
-        pc.addIceCandidate(new RTCIceCandidate(p.candidate)).catch(function () {});
-      } else if (p.kind === "share-bye") {
+    lkRoom = roomObj;
+    roomObj.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
+    roomObj.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+    roomObj.on(LivekitClient.RoomEvent.ParticipantDisconnected, function (p) {
+      if (p.identity === hostUsername) {
         showEnded("Share ended.", "The sharer stopped sharing.");
       }
-    };
-    ws.onclose = function () {
-      if (ended) return;
-      // v1.0.7: the signalling socket dying (network drop)
-      // does NOT end the share — the host may still be live.
-      // Re-join the room; the host re-offers on share-join.
-      // (A real share-bye arrives as a signal before the
-      // socket closes when the host stops sharing.)
-      scheduleRejoin();
-    };
-    ws.onerror = function () {
-      if (!offerSeen && !trackSeen && !ended) {
-        showEnded("Could not reach the share.", "Check your connection and try again.");
-      }
-    };
+    });
+    roomObj.on(LivekitClient.RoomEvent.Reconnecting, showReconnecting);
+    roomObj.on(LivekitClient.RoomEvent.Reconnected, hideReconnecting);
+    roomObj.on(LivekitClient.RoomEvent.Disconnected, function () {
+      if (!ended) scheduleRejoin();
+    });
+    try {
+      await roomObj.connect(tok.url, tok.token);
+      reconnectAttempts = 0;
+      // The host may already be publishing (joined late): attach
+      // tracks that are already in the room — the SDK also fires
+      // TrackSubscribed for them, but the sweep covers the race
+      // where the event fired before our listener attached.
+      roomObj.remoteParticipants.forEach(function (participant) {
+        participant.videoTrackPublications.forEach(function (pub) {
+          if (pub.track) onTrackSubscribed(pub.track, pub, participant);
+        });
+        participant.audioTrackPublications.forEach(function (pub) {
+          if (pub.track) onTrackSubscribed(pub.track, pub, participant);
+        });
+      });
+    } catch (e) {
+      if (!ended) scheduleRejoin();
+    }
   }
 
   if (!room || !pwd) {
